@@ -279,3 +279,51 @@ CREATE TABLE IF NOT EXISTS pf_events (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS pf_events_d ON pf_events (d DESC);
+
+-- Trading simulé manuel depuis le Monitor (services/api/sim.py) — aucun ordre envoyé à Deriv ---------
+CREATE TABLE IF NOT EXISTS sim_accounts (
+    id               serial PRIMARY KEY,
+    name             text NOT NULL,
+    currency         text NOT NULL DEFAULT 'USD',
+    balance          double precision NOT NULL,
+    initial_balance  double precision NOT NULL,
+    leverage         double precision NOT NULL DEFAULT 100 CHECK (leverage >= 1 AND leverage <= 3000),
+    commission_mode  text NOT NULL DEFAULT 'pct' CHECK (commission_mode IN ('pct', 'per_lot', 'none')),
+    commission_value double precision NOT NULL DEFAULT 0.024 CHECK (commission_value >= 0),
+    spread_pips      double precision NOT NULL DEFAULT 0 CHECK (spread_pips >= 0),
+    stop_out_level   double precision NOT NULL DEFAULT 50 CHECK (stop_out_level >= 0),
+    created_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS sim_positions (
+    id           bigserial PRIMARY KEY,
+    account_id   integer NOT NULL REFERENCES sim_accounts(id),
+    symbol       text NOT NULL,
+    side         text NOT NULL CHECK (side IN ('buy', 'sell')),
+    volume       double precision NOT NULL CHECK (volume > 0),
+    units        double precision NOT NULL,
+    entry_price  double precision NOT NULL,
+    entry_time   timestamptz NOT NULL DEFAULT now(),
+    sl           double precision,
+    tp           double precision,
+    margin       double precision NOT NULL,
+    commission   double precision NOT NULL DEFAULT 0,
+    spread       double precision NOT NULL DEFAULT 0,
+    status       text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+    exit_price   double precision,
+    exit_time    timestamptz,
+    pnl          double precision,
+    close_reason text
+);
+CREATE INDEX IF NOT EXISTS sim_positions_open ON sim_positions (symbol) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS sim_positions_account ON sim_positions (account_id, id DESC);
+CREATE TABLE IF NOT EXISTS sim_ledger (
+    id          bigserial PRIMARY KEY,
+    account_id  integer NOT NULL REFERENCES sim_accounts(id),
+    ts          timestamptz NOT NULL DEFAULT now(),
+    kind        text NOT NULL,
+    amount      double precision NOT NULL,
+    balance     double precision NOT NULL,
+    note        text,
+    position_id bigint
+);
+CREATE INDEX IF NOT EXISTS sim_ledger_account ON sim_ledger (account_id, id DESC);

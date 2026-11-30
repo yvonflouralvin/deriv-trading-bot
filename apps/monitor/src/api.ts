@@ -264,6 +264,20 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  simAccounts: () => call<SimAccount[]>('/sim/accounts'),
+  simAccount: (id: number) => call<SimAccount>(`/sim/accounts/${id}`),
+  simCreate: (b: SimSettings & { balance: number }) => call<SimAccount>('/sim/accounts', { method: 'POST', body: JSON.stringify(b) }),
+  simPatch: (id: number, b: Partial<SimSettings>) => call<SimAccount>(`/sim/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  simDeposit: (id: number, amount: number) => call<SimAccount>(`/sim/accounts/${id}/deposit`, { method: 'POST', body: JSON.stringify({ amount }) }),
+  simReset: (id: number, balance: number) => call<SimAccount>(`/sim/accounts/${id}/reset`, { method: 'POST', body: JSON.stringify({ balance }) }),
+  simHistory: (id: number, limit = 200) => call<{ positions: SimPosition[]; ledger: SimLedger[] }>(`/sim/accounts/${id}/history?limit=${limit}`),
+  simOrder: (b: { account_id: number; symbol: string; side: 'buy' | 'sell'; volume: number; sl?: number | null; tp?: number | null }) =>
+    call<SimPosition>('/sim/orders', { method: 'POST', body: JSON.stringify(b) }),
+  simModify: (id: number, sl: number | null, tp: number | null) =>
+    call<SimPosition>(`/sim/positions/${id}`, { method: 'PATCH', body: JSON.stringify({ sl, tp }) }),
+  simClose: (id: number) => call<SimPosition>(`/sim/positions/${id}/close`, { method: 'POST' }),
+  simPositions: (symbol: string, account_id?: number) =>
+    call<SimPosition[]>(`/sim/positions?symbol=${encodeURIComponent(symbol)}${account_id ? `&account_id=${account_id}` : ''}`),
   health: () => call<{ ok: boolean; auth_required: boolean }>('/health'),
   status: () => call<Record<string, CollectorStatus>>('/status'),
   timeframes: () => call<Timeframe[]>('/timeframes'),
@@ -307,11 +321,64 @@ export const api = {
   trendReports: () => call<TrendReport[]>('/trend-reports'),
 }
 
+
+// ---- trading simulé (aucun ordre envoyé à Deriv) ---------------------------
+export type CommissionMode = 'pct' | 'per_lot' | 'none'
+
+export interface SimSettings {
+  name: string
+  leverage: number
+  commission_mode: CommissionMode
+  commission_value: number
+  spread_pips: number
+  stop_out_level: number
+}
+
+export interface SimPosition {
+  id: number
+  account_id: number
+  symbol: string
+  side: 'buy' | 'sell'
+  volume: number
+  units: number
+  entry_price: number
+  entry_time: number
+  sl: number | null
+  tp: number | null
+  margin: number
+  commission: number
+  status: 'open' | 'closed'
+  exit_price: number | null
+  exit_time: number | null
+  pnl: number | null
+  close_reason: string | null
+  close_reason_label: string | null
+  current_price?: number | null
+}
+
+export interface SimAccount extends SimSettings {
+  id: number
+  currency: string
+  balance: number
+  initial_balance: number
+  created_at: number
+  equity: number
+  floating_pnl: number
+  margin_used: number
+  free_margin: number
+  margin_level: number | null
+  positions: SimPosition[]
+  stats: { closed_trades: number; win_rate: number | null; realized_pnl: number; return_pct: number }
+}
+
+export interface SimLedger { id: number; ts: number; kind: string; amount: number; balance: number; note: string | null; position_id: number | null }
+
 export type LiveMessage =
   | { type: 'tick'; symbol: string; time: number; price: number }
   | { type: 'candle'; symbol: string; tf: number; candle: Candle }
   | { type: 'trade'; symbol: string; trade: Trade }
   | { type: 'signal'; symbol: string; strategy_id: number; side: string; time: number; price: number; action: string }
+  | { type: 'sim'; event: 'open' | 'close' | 'modify'; symbol: string; account_id: number; position: SimPosition }
   | { type: 'subscribed' | 'pong' }
 
 /** WebSocket temps réel avec reconnexion automatique. */

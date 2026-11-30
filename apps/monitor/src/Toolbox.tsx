@@ -1,0 +1,468 @@
+// Boîte à outils du graphique : indicateurs, objets dessinés, trading simulé.
+// Le trading est SIMULÉ par le serveur (aucun ordre n'est envoyé à Deriv).
+
+import { useEffect, useMemo, useState } from 'react'
+import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
+import { api, type CommissionMode, type SimAccount, type SimLedger, type SimPosition, type SimSettings } from './api'
+import type { ChartHandle } from './Chart'
+import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, type IndicatorInstance } from './indicators'
+
+export type ToolboxTab = 'indicators' | 'objects' | 'trading'
+
+// ---- outils de dessin proposés --------------------------------------------------
+const OBJECT_TOOLS: { kind: DrawingKind; icon: string; label: string; group: string }[] = [
+  { kind: 'trend-line', icon: '╱', label: 'Ligne de tendance', group: 'Lignes' },
+  { kind: 'ray', icon: '↗', label: 'Rayon', group: 'Lignes' },
+  { kind: 'extended-line', icon: '⟷', label: 'Ligne étendue', group: 'Lignes' },
+  { kind: 'horizontal-line', icon: '―', label: 'Ligne horizontale', group: 'Lignes' },
+  { kind: 'horizontal-ray', icon: '⟶', label: 'Rayon horizontal', group: 'Lignes' },
+  { kind: 'vertical-line', icon: '│', label: 'Ligne verticale', group: 'Lignes' },
+  { kind: 'parallel-channel', icon: '⫽', label: 'Canal parallèle', group: 'Lignes' },
+  { kind: 'arrow', icon: '➝', label: 'Flèche', group: 'Formes' },
+  { kind: 'arrow-mark-up', icon: '▲', label: 'Flèche haut', group: 'Formes' },
+  { kind: 'arrow-mark-down', icon: '▼', label: 'Flèche bas', group: 'Formes' },
+  { kind: 'rectangle', icon: '▭', label: 'Rectangle', group: 'Formes' },
+  { kind: 'circle', icon: '◯', label: 'Cercle', group: 'Formes' },
+  { kind: 'ellipse', icon: '⬭', label: 'Ellipse', group: 'Formes' },
+  { kind: 'triangle', icon: '△', label: 'Triangle', group: 'Formes' },
+  { kind: 'brush', icon: '✎', label: 'Pinceau', group: 'Formes' },
+  { kind: 'text', icon: 'T', label: 'Texte', group: 'Annotations' },
+  { kind: 'callout', icon: '💬', label: 'Bulle', group: 'Annotations' },
+  { kind: 'price-label', icon: '🏷', label: 'Étiquette de prix', group: 'Annotations' },
+  { kind: 'flag-mark', icon: '⚑', label: 'Drapeau', group: 'Annotations' },
+  { kind: 'fib-retracement', icon: 'ƒ', label: 'Retracement de Fibonacci', group: 'Mesures' },
+  { kind: 'price-range', icon: '↕', label: 'Mesure de prix', group: 'Mesures' },
+  { kind: 'date-range', icon: '↔', label: 'Mesure de durée', group: 'Mesures' },
+  { kind: 'long-position', icon: '⬆', label: 'Position longue (projection)', group: 'Mesures' },
+  { kind: 'short-position', icon: '⬇', label: 'Position courte (projection)', group: 'Mesures' },
+]
+const kindLabel = (k: string) => OBJECT_TOOLS.find((t) => t.kind === k)?.label ?? k
+
+// ---- caractéristiques des actifs (identiques au serveur : services/api/sim.py) ----
+const isForex = (s: string) => s.startsWith('frx') && s.length === 9
+const lotSize = (s: string) => (['frxXAUUSD', 'frxXAGUSD', 'frxXPTUSD', 'frxXPDUSD'].includes(s) ? 100 : isForex(s) ? 100_000 : 1)
+const pipSize = (s: string) => (isForex(s) && !s.startsWith('frxX') ? (s.endsWith('JPY') ? 0.01 : 0.0001) : 0.01)
+const usdFactor = (s: string, px: number) => (isForex(s) && s.slice(3, 6) === 'USD' ? 1 / px : 1)   // estimation (paires croisées ≈ 1)
+
+const money = (v: number | null | undefined) => (v == null ? '—' : `${v < 0 ? '−' : ''}${Math.abs(v).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $`)
+const fmtPx = (v: number | null | undefined) => (v == null ? '—' : v.toFixed(v >= 100 ? 3 : 5))
+const errText = (e: unknown) => {
+  const m = e instanceof Error ? e.message : String(e)
+  const j = m.indexOf('{')
+  if (j >= 0) { try { return JSON.parse(m.slice(j)).detail ?? m } catch { /* texte brut */ } }
+  return m
+}
+
+interface Props {
+  tab: ToolboxTab
+  onTab: (t: ToolboxTab) => void
+  symbol: string
+  price: number | null
+  indicators: IndicatorInstance[]
+  onIndicators: (l: IndicatorInstance[]) => void
+  tool: DrawingKind | null
+  onTool: (k: DrawingKind | null) => void
+  magnet: boolean
+  onMagnet: (on: boolean) => void
+  drawings: readonly Drawing[]
+  chart: { current: ChartHandle | null }
+  onClearDrawings: () => void
+  accountId: number | null
+  onAccountId: (id: number | null) => void
+  onSimPositions: (p: SimPosition[]) => void
+  simSignal: number
+  onClose: () => void
+}
+
+export default function Toolbox(p: Props) {
+  return (
+    <aside className="toolbox">
+      <div className="tb-head">
+        <div className="tabs">
+          <button className={p.tab === 'indicators' ? 'on' : ''} onClick={() => p.onTab('indicators')}>Indicateurs</button>
+          <button className={p.tab === 'objects' ? 'on' : ''} onClick={() => p.onTab('objects')}>Objets</button>
+          <button className={p.tab === 'trading' ? 'on' : ''} onClick={() => p.onTab('trading')}>Trading</button>
+        </div>
+        <button title="Fermer la boîte à outils" onClick={p.onClose}>✕</button>
+      </div>
+      <div className="tb-body">
+        {p.tab === 'indicators' && <IndicatorsTab {...p} />}
+        {p.tab === 'objects' && <ObjectsTab {...p} />}
+        {p.tab === 'trading' && <TradingTab {...p} />}
+      </div>
+    </aside>
+  )
+}
+
+// =============================================================================== indicateurs
+function IndicatorsTab(p: Props) {
+  const [pick, setPick] = useState(INDICATORS[0].id)
+  const upd = (uid: string, patch: Partial<IndicatorInstance>) => p.onIndicators(p.indicators.map((i) => (i.uid === uid ? { ...i, ...patch } : i)))
+  return (
+    <>
+      <div className="tb-row">
+        <select value={pick} onChange={(e) => setPick(e.target.value)}>
+          <optgroup label="Sur le graphique">
+            {INDICATORS.filter((d) => d.placement === 'overlay').map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </optgroup>
+          <optgroup label="Panneau séparé">
+            {INDICATORS.filter((d) => d.placement === 'pane').map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </optgroup>
+        </select>
+        <button className="primary" onClick={() => p.onIndicators([...p.indicators, newIndicator(pick)])}>+ Ajouter</button>
+      </div>
+      <p className="muted small">{indicatorDef(pick)?.description}</p>
+      {p.indicators.length === 0 && <p className="muted">Aucun indicateur sur le graphique.</p>}
+      {p.indicators.map((i) => {
+        const d = indicatorDef(i.id)
+        if (!d) return null
+        return (
+          <div key={i.uid} className="tb-card">
+            <div className="tb-card-head">
+              <strong>{indicatorLabel(i)}</strong>
+              <span className="muted small">{d.placement === 'overlay' ? 'graphique' : 'panneau'}</span>
+              <span className="grow" />
+              <button title={i.visible ? 'Masquer' : 'Afficher'} onClick={() => upd(i.uid, { visible: !i.visible })}>{i.visible ? '👁' : '🚫'}</button>
+              <button title="Supprimer" onClick={() => p.onIndicators(p.indicators.filter((x) => x.uid !== i.uid))}>🗑</button>
+            </div>
+            <div className="tb-params">
+              {d.params.map((pr) => (
+                <label key={pr.key}>
+                  <span>{pr.label}</span>
+                  <input type="number" min={pr.min} max={pr.max} step={pr.step ?? 1} value={i.params[pr.key]}
+                         onChange={(e) => {
+                           const v = Number(e.target.value)
+                           if (Number.isFinite(v) && v >= pr.min && v <= pr.max) upd(i.uid, { params: { ...i.params, [pr.key]: v } })
+                         }} />
+                </label>
+              ))}
+              {i.colors.map((c, k) => (
+                <label key={k} className="color">
+                  <span>Couleur {i.colors.length > 1 ? k + 1 : ''}</span>
+                  <input type="color" value={c.slice(0, 7)} onChange={(e) => upd(i.uid, { colors: i.colors.map((x, j) => (j === k ? e.target.value : x)) })} />
+                </label>
+              ))}
+            </div>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+// =============================================================================== objets
+function ObjectsTab(p: Props) {
+  const groups = [...new Set(OBJECT_TOOLS.map((t) => t.group))]
+  return (
+    <>
+      {groups.map((g) => (
+        <div key={g}>
+          <div className="tb-title">{g}</div>
+          <div className="tb-tools">
+            {OBJECT_TOOLS.filter((t) => t.group === g).map((t) => (
+              <button key={t.kind} title={t.label} className={p.tool === t.kind ? 'on' : ''} onClick={() => p.onTool(p.tool === t.kind ? null : t.kind)}>
+                <span className="ico">{t.icon}</span><span className="small">{t.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
+      <div className="tb-row">
+        <button className={p.magnet ? 'on' : ''} onClick={() => p.onMagnet(!p.magnet)}>🧲 Aimant {p.magnet ? 'activé' : 'désactivé'}</button>
+        <span className="grow" />
+        <button onClick={p.onClearDrawings} disabled={!p.drawings.length}>🗑 Tout effacer</button>
+      </div>
+      <div className="tb-title">Objets sur {p.symbol} ({p.drawings.length})</div>
+      {p.drawings.length === 0 && <p className="muted">Aucun objet. Choisissez un outil puis cliquez sur le graphique.</p>}
+      {p.drawings.map((d) => {
+        const hidden = Boolean((d as { hidden?: boolean }).hidden)
+        return (
+          <div key={d.id} className="tb-item">
+            <button className="grow left" title="Sélectionner sur le graphique" onClick={() => p.chart.current?.selectDrawing(d.id)}>{kindLabel(d.kind)}</button>
+            <button title={hidden ? 'Afficher' : 'Masquer'} onClick={() => p.chart.current?.setDrawingHidden(d.id, !hidden)}>{hidden ? '🚫' : '👁'}</button>
+            <button title="Supprimer" onClick={() => p.chart.current?.removeDrawing(d.id)}>🗑</button>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+// =============================================================================== trading simulé
+const DEFAULTS: SimSettings & { balance: number } = {
+  name: 'Compte simulé', balance: 500, leverage: 100, commission_mode: 'pct', commission_value: 0.024, spread_pips: 0, stop_out_level: 50,
+}
+
+function TradingTab(p: Props) {
+  const [accounts, setAccounts] = useState<SimAccount[]>([])
+  const [acc, setAcc] = useState<SimAccount | null>(null)
+  const [hist, setHist] = useState<{ positions: SimPosition[]; ledger: SimLedger[] } | null>(null)
+  const [view, setView] = useState<'ticket' | 'history' | 'settings' | 'new'>('ticket')
+  const [volume, setVolume] = useState(0.01)
+  const [sl, setSl] = useState('')
+  const [tp, setTp] = useState('')
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const flash = (ok: boolean, text: string) => { setMsg({ ok, text }); window.setTimeout(() => setMsg(null), 5000) }
+
+  // comptes
+  useEffect(() => {
+    api.simAccounts().then((l) => {
+      setAccounts(l)
+      if (!l.length) setView('new')
+      else if (p.accountId == null || !l.some((a) => a.id === p.accountId)) p.onAccountId(l[0].id)
+    }).catch((e) => flash(false, errText(e)))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // résumé du compte (rafraîchi en continu) + positions de l'actif pour le graphique
+  useEffect(() => {
+    if (p.accountId == null) return
+    let stop = false
+    const load = () => {
+      api.simAccount(p.accountId!).then((a) => { if (!stop) setAcc(a) }).catch(() => {})
+      api.simPositions(p.symbol, p.accountId!).then((l) => { if (!stop) p.onSimPositions(l) }).catch(() => {})
+    }
+    load()
+    const id = window.setInterval(load, 2000)
+    return () => { stop = true; window.clearInterval(id) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.accountId, p.symbol, p.simSignal])
+
+  useEffect(() => {
+    if (view === 'history' && p.accountId != null) api.simHistory(p.accountId).then(setHist).catch((e) => flash(false, errText(e)))
+  }, [view, p.accountId, p.simSignal])
+
+  const px = p.price
+  const est = useMemo(() => {
+    if (!acc || px == null || !(volume > 0)) return null
+    const notional = volume * lotSize(p.symbol) * px * usdFactor(p.symbol, px)
+    const comm = acc.commission_mode === 'pct' ? (notional * acc.commission_value) / 100 : acc.commission_mode === 'per_lot' ? volume * acc.commission_value : 0
+    const pipUsd = volume * lotSize(p.symbol) * pipSize(p.symbol) * usdFactor(p.symbol, px)
+    return { notional, margin: notional / acc.leverage, comm, pipUsd }
+  }, [acc, px, volume, p.symbol])
+  const spread = acc ? acc.spread_pips * pipSize(p.symbol) : 0
+  const ask = px == null ? null : px + spread / 2
+  const bid = px == null ? null : px - spread / 2
+
+  const order = async (side: 'buy' | 'sell') => {
+    if (p.accountId == null) return
+    setBusy(true)
+    try {
+      const pos = await api.simOrder({ account_id: p.accountId, symbol: p.symbol, side, volume,
+        sl: sl ? Number(sl) : null, tp: tp ? Number(tp) : null })
+      flash(true, `${side === 'buy' ? 'Achat' : 'Vente'} ${pos.volume} lot ${pos.symbol} à ${fmtPx(pos.entry_price)} (commission ${money(pos.commission)})`)
+      setSl(''); setTp('')
+      setAcc(await api.simAccount(p.accountId))
+      p.onSimPositions(await api.simPositions(p.symbol, p.accountId))
+    } catch (e) { flash(false, errText(e)) } finally { setBusy(false) }
+  }
+  const closePos = async (id: number) => {
+    try {
+      const r = await api.simClose(id)
+      flash((r.pnl ?? 0) >= 0, `Position clôturée : ${money(r.pnl)}`)
+      if (p.accountId != null) { setAcc(await api.simAccount(p.accountId)); p.onSimPositions(await api.simPositions(p.symbol, p.accountId)) }
+    } catch (e) { flash(false, errText(e)) }
+  }
+
+  const sel = (
+    <div className="tb-row">
+      <select value={p.accountId ?? ''} onChange={(e) => p.onAccountId(Number(e.target.value))}>
+        {accounts.map((a) => <option key={a.id} value={a.id}>{a.name} · levier {a.leverage}</option>)}
+      </select>
+      <button onClick={() => setView('new')} title="Créer un compte simulé">+ Compte</button>
+    </div>
+  )
+
+  if (view === 'new') {
+    return <AccountForm title="Nouveau compte simulé" initial={DEFAULTS} withBalance onCancel={accounts.length ? () => setView('ticket') : undefined}
+      onSubmit={async (v) => {
+        try {
+          const a = await api.simCreate(v as SimSettings & { balance: number })
+          setAccounts([...accounts, a]); p.onAccountId(a.id); setView('ticket'); flash(true, `Compte « ${a.name} » créé avec ${money(a.balance)}`)
+        } catch (e) { flash(false, errText(e)) }
+      }} msg={msg} />
+  }
+  if (!acc) return <>{sel}<p className="muted">Chargement du compte…</p></>
+
+  const mine = acc.positions
+  return (
+    <>
+      {sel}
+      <div className="tb-account">
+        <div><span className="muted small">Solde</span><strong>{money(acc.balance)}</strong></div>
+        <div><span className="muted small">Fonds propres</span><strong className={acc.floating_pnl >= 0 ? 'up' : 'down'}>{money(acc.equity)}</strong></div>
+        <div><span className="muted small">Latent</span><strong className={acc.floating_pnl >= 0 ? 'up' : 'down'}>{money(acc.floating_pnl)}</strong></div>
+        <div><span className="muted small">Marge utilisée</span><strong>{money(acc.margin_used)}</strong></div>
+        <div><span className="muted small">Marge libre</span><strong>{money(acc.free_margin)}</strong></div>
+        <div><span className="muted small">Niveau de marge</span>
+          <strong className={acc.margin_level != null && acc.margin_level < acc.stop_out_level * 2 ? 'down' : ''}>
+            {acc.margin_level == null ? '—' : `${acc.margin_level.toFixed(0)} %`}</strong></div>
+      </div>
+      <p className="muted small">
+        Levier {acc.leverage} · commission {acc.commission_mode === 'pct' ? `${acc.commission_value} % du nominal` : acc.commission_mode === 'per_lot' ? `${acc.commission_value} $/lot/côté` : 'aucune'}
+        {' '}· spread {acc.spread_pips} pip · liquidation sous {acc.stop_out_level} % · bilan {acc.stats.return_pct >= 0 ? '+' : ''}{acc.stats.return_pct.toFixed(1)} %
+      </p>
+      <div className="tabs sub">
+        <button className={view === 'ticket' ? 'on' : ''} onClick={() => setView('ticket')}>Ordre & positions</button>
+        <button className={view === 'history' ? 'on' : ''} onClick={() => setView('history')}>Historique</button>
+        <button className={view === 'settings' ? 'on' : ''} onClick={() => setView('settings')}>Réglages</button>
+      </div>
+      {msg && <p className={msg.ok ? 'up small' : 'down small'}>{msg.text}</p>}
+
+      {view === 'ticket' && (
+        <>
+          <div className="tb-card">
+            <div className="tb-card-head"><strong>{p.symbol}</strong><span className="grow" /><span className="muted small">prix {fmtPx(px)}</span></div>
+            <div className="tb-params">
+              <label><span>Volume (lots)</span><input type="number" min={0.01} step={0.01} value={volume} onChange={(e) => setVolume(Number(e.target.value))} /></label>
+              <label><span>Stop-loss (prix)</span><input type="number" step="any" placeholder="facultatif" value={sl} onChange={(e) => setSl(e.target.value)} /></label>
+              <label><span>Take-profit (prix)</span><input type="number" step="any" placeholder="facultatif" value={tp} onChange={(e) => setTp(e.target.value)} /></label>
+            </div>
+            {est && (
+              <p className="muted small">
+                Nominal ≈ {money(est.notional)} · marge ≈ {money(est.margin)} · commission ≈ {money(est.comm)} · 1 pip ≈ {money(est.pipUsd)}
+                {lotSize(p.symbol) > 1 ? ` · 1 lot = ${lotSize(p.symbol).toLocaleString('fr-FR')} unités` : ' · 1 lot = 1 unité'}
+              </p>
+            )}
+            <div className="tb-row">
+              <button className="sell" disabled={busy || bid == null} onClick={() => order('sell')}>Vendre<br /><small>{fmtPx(bid)}</small></button>
+              <button className="buy" disabled={busy || ask == null} onClick={() => order('buy')}>Acheter<br /><small>{fmtPx(ask)}</small></button>
+            </div>
+          </div>
+          <div className="tb-title">Positions ouvertes ({mine.length})</div>
+          {mine.length === 0 && <p className="muted">Aucune position ouverte.</p>}
+          {mine.map((pos) => <PositionRow key={pos.id} pos={pos} onClose={() => closePos(pos.id)}
+            onSave={async (s, t) => { try { await api.simModify(pos.id, s, t); flash(true, 'Niveaux modifiés') } catch (e) { flash(false, errText(e)) } }} />)}
+        </>
+      )}
+
+      {view === 'history' && (
+        <>
+          <div className="tb-title">Trades clôturés ({acc.stats.closed_trades}) · réussite {acc.stats.win_rate == null ? '—' : `${(acc.stats.win_rate * 100).toFixed(0)} %`} · résultat {money(acc.stats.realized_pnl)}</div>
+          <table className="tb-table">
+            <thead><tr><th>Date</th><th>Actif</th><th>Sens</th><th>Lots</th><th>Entrée → sortie</th><th>Motif</th><th>Résultat</th></tr></thead>
+            <tbody>
+              {(hist?.positions ?? []).map((x) => (
+                <tr key={x.id}>
+                  <td>{x.exit_time ? new Date(x.exit_time * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : ''}</td>
+                  <td>{x.symbol}</td><td>{x.side === 'buy' ? 'achat' : 'vente'}</td><td>{x.volume}</td>
+                  <td>{fmtPx(x.entry_price)} → {fmtPx(x.exit_price)}</td><td>{x.close_reason_label}</td>
+                  <td className={(x.pnl ?? 0) >= 0 ? 'up' : 'down'}>{money(x.pnl)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="tb-title">Mouvements du compte</div>
+          <table className="tb-table">
+            <tbody>
+              {(hist?.ledger ?? []).map((l) => (
+                <tr key={l.id}><td>{new Date(l.ts * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}</td>
+                  <td>{l.note}</td><td className={l.amount >= 0 ? 'up' : 'down'}>{money(l.amount)}</td><td>{money(l.balance)}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+
+      {view === 'settings' && (
+        <>
+          <AccountForm title="Réglages du compte" initial={acc} onSubmit={async (v) => {
+            try { setAcc(await api.simPatch(acc.id, v)); flash(true, 'Réglages enregistrés') } catch (e) { flash(false, errText(e)) }
+          }} msg={null} />
+          <FundsForm acc={acc} onDone={(a, text) => { setAcc(a); flash(true, text) }} onError={(e) => flash(false, errText(e))} />
+        </>
+      )}
+    </>
+  )
+}
+
+function PositionRow({ pos, onClose, onSave }: { pos: SimPosition; onClose: () => void; onSave: (sl: number | null, tp: number | null) => void }) {
+  const [sl, setSl] = useState(pos.sl?.toString() ?? '')
+  const [tp, setTp] = useState(pos.tp?.toString() ?? '')
+  const dirty = sl !== (pos.sl?.toString() ?? '') || tp !== (pos.tp?.toString() ?? '')
+  return (
+    <div className="tb-card">
+      <div className="tb-card-head">
+        <strong className={pos.side === 'buy' ? 'buy-txt' : 'sell-txt'}>{pos.side === 'buy' ? 'Achat' : 'Vente'} {pos.volume}</strong>
+        <span>{pos.symbol}</span><span className="grow" />
+        <strong className={(pos.pnl ?? 0) >= 0 ? 'up' : 'down'}>{money(pos.pnl)}</strong>
+        <button title="Clôturer au prix du marché" onClick={onClose}>✕</button>
+      </div>
+      <p className="muted small">Entrée {fmtPx(pos.entry_price)} · actuel {fmtPx(pos.current_price)} · marge {money(pos.margin)} · commission {money(pos.commission)}</p>
+      <div className="tb-params">
+        <label><span>SL</span><input type="number" step="any" value={sl} placeholder="aucun" onChange={(e) => setSl(e.target.value)} /></label>
+        <label><span>TP</span><input type="number" step="any" value={tp} placeholder="aucun" onChange={(e) => setTp(e.target.value)} /></label>
+        {dirty && <button className="primary" onClick={() => onSave(sl ? Number(sl) : null, tp ? Number(tp) : null)}>Enregistrer</button>}
+      </div>
+    </div>
+  )
+}
+
+function AccountForm({ title, initial, withBalance, onSubmit, onCancel, msg }: {
+  title: string; initial: SimSettings & { balance?: number }; withBalance?: boolean
+  onSubmit: (v: SimSettings & { balance?: number }) => void; onCancel?: () => void; msg: { ok: boolean; text: string } | null
+}) {
+  const [v, setV] = useState({ ...initial })
+  const set = (k: string, x: string | number) => setV((o) => ({ ...o, [k]: x }))
+  const presets: Record<string, Partial<SimSettings>> = {
+    'Deriv Multipliers (0,024 % du nominal)': { commission_mode: 'pct', commission_value: 0.024, spread_pips: 0, leverage: 100 },
+    'Courtier ECN (3,5 $/lot/côté + 0,2 pip)': { commission_mode: 'per_lot', commission_value: 3.5, spread_pips: 0.2, leverage: 30 },
+    'Sans frais': { commission_mode: 'none', commission_value: 0, spread_pips: 0 },
+  }
+  return (
+    <div className="tb-card">
+      <div className="tb-card-head"><strong>{title}</strong></div>
+      <div className="tb-row">
+        <select defaultValue="" onChange={(e) => { const pr = presets[e.target.value]; if (pr) setV((o) => ({ ...o, ...pr })) }}>
+          <option value="" disabled>Modèle de frais…</option>
+          {Object.keys(presets).map((k) => <option key={k}>{k}</option>)}
+        </select>
+      </div>
+      <div className="tb-params">
+        <label><span>Nom</span><input value={v.name} onChange={(e) => set('name', e.target.value)} /></label>
+        {withBalance && <label><span>Solde de départ ($)</span><input type="number" min={1} value={v.balance} onChange={(e) => set('balance', Number(e.target.value))} /></label>}
+        <label><span>Levier (1:x)</span><input type="number" min={1} max={3000} value={v.leverage} onChange={(e) => set('leverage', Number(e.target.value))} /></label>
+        <label><span>Commission</span>
+          <select value={v.commission_mode} onChange={(e) => set('commission_mode', e.target.value as CommissionMode)}>
+            <option value="pct">% du nominal (à l'ouverture)</option>
+            <option value="per_lot">$ par lot et par côté</option>
+            <option value="none">aucune</option>
+          </select></label>
+        {v.commission_mode !== 'none' && <label><span>{v.commission_mode === 'pct' ? 'Taux (%)' : 'Montant ($/lot)'}</span>
+          <input type="number" min={0} step="any" value={v.commission_value} onChange={(e) => set('commission_value', Number(e.target.value))} /></label>}
+        <label><span>Spread simulé (pips)</span><input type="number" min={0} step="any" value={v.spread_pips} onChange={(e) => set('spread_pips', Number(e.target.value))} /></label>
+        <label><span>Liquidation sous (% de marge)</span><input type="number" min={0} value={v.stop_out_level} onChange={(e) => set('stop_out_level', Number(e.target.value))} /></label>
+      </div>
+      <div className="tb-row">
+        {onCancel && <button onClick={onCancel}>Annuler</button>}
+        <span className="grow" />
+        <button className="primary" onClick={() => onSubmit(v)}>Enregistrer</button>
+      </div>
+      {msg && <p className={msg.ok ? 'up small' : 'down small'}>{msg.text}</p>}
+    </div>
+  )
+}
+
+function FundsForm({ acc, onDone, onError }: { acc: SimAccount; onDone: (a: SimAccount, text: string) => void; onError: (e: unknown) => void }) {
+  const [amount, setAmount] = useState(100)
+  const [reset, setReset] = useState(acc.initial_balance)
+  return (
+    <div className="tb-card">
+      <div className="tb-card-head"><strong>Fonds</strong></div>
+      <div className="tb-params">
+        <label><span>Montant ($)</span><input type="number" value={amount} onChange={(e) => setAmount(Number(e.target.value))} /></label>
+        <button onClick={() => api.simDeposit(acc.id, Math.abs(amount)).then((a) => onDone(a, `Dépôt de ${money(Math.abs(amount))}`)).catch(onError)}>Déposer</button>
+        <button onClick={() => api.simDeposit(acc.id, -Math.abs(amount)).then((a) => onDone(a, `Retrait de ${money(Math.abs(amount))}`)).catch(onError)}>Retirer</button>
+      </div>
+      <div className="tb-params">
+        <label><span>Repartir avec ($)</span><input type="number" min={1} value={reset} onChange={(e) => setReset(Number(e.target.value))} /></label>
+        <button className="danger" onClick={() => {
+          if (window.confirm(`Clôturer toutes les positions et repartir avec ${money(reset)} ?`)) {
+            api.simReset(acc.id, reset).then((a) => onDone(a, 'Compte réinitialisé')).catch(onError)
+          }
+        }}>Réinitialiser</button>
+      </div>
+    </div>
+  )
+}

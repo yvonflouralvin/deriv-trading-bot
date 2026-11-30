@@ -3,21 +3,33 @@ import {
   CandlestickSeries,
   ColorType,
   CrosshairMode,
+  HistogramSeries,
   LineSeries,
+  LineStyle,
   createChart,
   createSeriesMarkers,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
+  type SeriesType,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts'
-import { DrawingManager, type DrawingKind } from 'lightweight-charts-drawing'
+import { DrawingManager, type Drawing, type DrawingKind } from 'lightweight-charts-drawing'
 import {
-  api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type Timeframe, type Trade, type TrendSeries,
+  api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimPosition, type Timeframe, type Trade, type TrendSeries,
 } from './api'
+import { indicatorDef, type IndicatorInstance } from './indicators'
 import { STRATEGIES } from './strategies'
+
+/** commandes de la boîte à outils sur les objets dessinés */
+export interface ChartHandle {
+  removeDrawing: (id: string) => void
+  setDrawingHidden: (id: string, hidden: boolean) => void
+  selectDrawing: (id: string) => void
+}
 
 export interface ActiveStrategy {
   id: string
@@ -36,6 +48,12 @@ interface Props {
   showTrades: boolean
   trendBand: boolean
   trendTfs: Timeframe[]
+  indicators: IndicatorInstance[]
+  simPositions: SimPosition[]
+  handle?: { current: ChartHandle | null }
+  onDrawings?: (list: readonly Drawing[]) => void
+  onPrice?: (price: number) => void
+  onSim?: () => void
   onToolDone: () => void
   onLive: (connected: boolean) => void
   onError: (e: unknown) => void
@@ -49,6 +67,9 @@ export default function Chart(p: Props) {
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const markers = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
   const lines = useRef<ISeriesApi<'Line'>[]>([])
+  const indSeries = useRef<{ key: string; series: ISeriesApi<SeriesType>[] }>({ key: '', series: [] })
+  const indFrame = useRef(0)
+  const posLines = useRef<IPriceLine[]>([])
   const drawings = useRef<DrawingManager | null>(null)
   const feed = useRef<LiveFeed | null>(null)
   const bars = useRef<Candle[]>([])
@@ -92,6 +113,14 @@ export default function Chart(p: Props) {
       }, 600)
     })
     dm.on('tool', (kind) => { if (kind === null) latest.current.onToolDone() })
+    dm.on('change', () => latest.current.onDrawings?.(dm.drawings()))
+    if (latest.current.handle) {
+      latest.current.handle.current = {
+        removeDrawing: (id) => dm.remove(id),
+        setDrawingHidden: (id, hidden) => dm.setHidden(id, hidden),
+        selectDrawing: (id) => dm.select([id]),
+      }
+    }
 
     c.subscribeCrosshairMove((param) => {
       const d = param.seriesData.get(s) as Candle | undefined
@@ -111,6 +140,7 @@ export default function Chart(p: Props) {
           bars.current = [...older, ...bars.current]
           s.setData(bars.current.map((b) => ({ ...b, time: t(b.time) })))
           redrawStrategies()
+          renderIndicators()
           setCount(bars.current.length)
           loadTrends(bars.current[0].time)
         })
@@ -136,6 +166,8 @@ export default function Chart(p: Props) {
   // ---- temps réel ----------------------------------------------------------
   function onLive(m: LiveMessage) {
     const v = view.current
+    if (m.type === 'sim') { latest.current.onSim?.(); return }
+    if (m.type === 'tick' && m.symbol === v.symbol) latest.current.onPrice?.(m.price)
     if (m.type === 'trade' && m.symbol === v.symbol) {
       trades.current.set(m.trade.id, m.trade)
       redrawStrategies()
@@ -149,6 +181,7 @@ export default function Chart(p: Props) {
     else b.push(m.candle)
     series.current.update({ ...m.candle, time: t(m.candle.time) })
     redrawStrategies()
+    scheduleIndicators()
     scheduleBand()
     setLegend((cur) => (cur && cur.time !== m.candle.time ? cur : m.candle))
   }
@@ -171,11 +204,16 @@ export default function Chart(p: Props) {
       .then(([candles, saved]) => {
         if (cancelled || !series.current) return
         bars.current = candles
+        // précision de l'axe des prix adaptée à l'actif (ex. 5 décimales pour EUR/USD, 3 pour USD/JPY)
+        const dec = Math.min(8, Math.max(2, ...candles.slice(-200).map((b) => (String(b.close).split('.')[1] ?? '').length)))
+        series.current.applyOptions({ priceFormat: { type: 'price', precision: dec, minMove: 10 ** -dec } })
         series.current.setData(candles.map((b) => ({ ...b, time: t(b.time) })))
         chart.current?.timeScale().scrollToRealTime()
         setLegend(candles[candles.length - 1] ?? null)
         setCount(candles.length)
         redrawStrategies()
+        renderIndicators()
+        if (candles.length) latest.current.onPrice?.(candles[candles.length - 1].close)
         if (candles.length) loadTrends(candles[0].time)
         if (candles.length) {
           api.trades({ symbol: p.symbol, since: candles[0].time, limit: 2000 }).then((ts) => {
@@ -192,6 +230,7 @@ export default function Chart(p: Props) {
         } finally {
           v.importing = false
         }
+        latest.current.onDrawings?.(dm.drawings())
       })
       .catch((e) => { if (!cancelled) p.onError(e) })
     return () => { cancelled = true }
@@ -241,7 +280,11 @@ export default function Chart(p: Props) {
     const W = Math.max(0, el.clientWidth - c.priceScale('right').width())
     const H = rows * (rowH + gap) + gap
     const dpr = window.devicePixelRatio || 1
-    cv.style.bottom = `${ts.height() + 34}px`   // au-dessus du logo TradingView (attribution)
+    // en bas du panneau principal (au-dessus du logo TradingView et des panneaux d'indicateurs)
+    const mainH = c.panes()[0]?.getHeight() ?? el.clientHeight - ts.height()
+    const extraPanes = c.panes().length > 1
+    cv.style.bottom = 'auto'
+    cv.style.top = `${Math.max(0, mainH - H - (extraPanes ? 4 : 34))}px`
     cv.style.width = `${W}px`
     cv.style.height = `${H}px`
     cv.width = Math.round(W * dpr)
@@ -300,6 +343,70 @@ export default function Chart(p: Props) {
     tfs.forEach((tf, k) => ctx.fillText(label(tf), 4, gap + k * (rowH + gap) + rowH / 2))
     ctx.fillText('Align.', 4, gap + tfs.length * (rowH + gap) + rowH / 2)
   }
+
+  // ---- indicateurs -------------------------------------------------------------
+  useEffect(() => { renderIndicators() }, [p.indicators]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  function scheduleIndicators() {
+    cancelAnimationFrame(indFrame.current)
+    indFrame.current = requestAnimationFrame(() => renderIndicators())
+  }
+
+  function renderIndicators() {
+    const c = chart.current
+    if (!c) return
+    const list = latest.current.indicators.filter((i) => i.visible && indicatorDef(i.id))
+    const key = JSON.stringify(list.map((i) => [i.uid, i.id, i.params, i.colors]))
+    const outs = list.map((i) => ({ i, def: indicatorDef(i.id)!, out: indicatorDef(i.id)!.compute(bars.current, i.params, i.colors) }))
+    if (key !== indSeries.current.key) {
+      indSeries.current.series.forEach((x) => c.removeSeries(x))
+      const created: ISeriesApi<SeriesType>[] = []
+      let pane = 0
+      for (const { def, out } of outs) {
+        const idx = def.placement === 'overlay' ? 0 : ++pane
+        // précision adaptée à l'amplitude des valeurs (MACD/ATR en forex : 5 décimales ; RSI : 2)
+        const mx = Math.max(0, ...out.lines.flatMap((l) => l.data.slice(-300).map((d) => Math.abs(d.value))))
+        const dec = def.placement === 'overlay' ? Math.max(2, (series.current?.options().priceFormat as { precision?: number })?.precision ?? 2)
+          : mx < 0.01 ? 6 : mx < 1 ? 5 : mx < 100 ? 2 : 1
+        const priceFormat = { type: 'price' as const, precision: dec, minMove: 10 ** -dec }
+        out.lines.forEach((l, k) => {
+          const opts = { color: l.color, priceLineVisible: false, lastValueVisible: true, priceFormat, title: k === 0 || def.placement === 'overlay' ? l.name : '' }
+          const sr = l.kind === 'histogram'
+            ? c.addSeries(HistogramSeries, opts, idx)
+            : c.addSeries(LineSeries, { ...opts, lineWidth: 1, crosshairMarkerVisible: false }, idx)
+          if (k === 0) (out.levels ?? []).forEach((lv) => sr.createPriceLine({ price: lv, color: '#787b86', lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true, title: '' }))
+          created.push(sr)
+        })
+      }
+      indSeries.current = { key, series: created }
+      c.panes().forEach((pn, k) => pn.setStretchFactor(k === 0 ? 4 : 1))   // panneaux d'indicateurs de taille égale
+      scheduleBand()
+    }
+    let n = 0
+    for (const { out } of outs) {
+      for (const l of out.lines) {
+        indSeries.current.series[n++]?.setData(l.data.map((d) => ({ time: t(d.time), value: d.value, ...(d.color ? { color: d.color } : {}) })))
+      }
+    }
+  }
+
+  // ---- positions simulées : lignes d'entrée / SL / TP ----------------------------
+  useEffect(() => {
+    const s = series.current
+    if (!s) return
+    posLines.current.forEach((l) => s.removePriceLine(l))
+    posLines.current = []
+    for (const pos of p.simPositions) {
+      if (pos.status !== 'open' || pos.symbol !== view.current.symbol) continue
+      const buy = pos.side === 'buy'
+      posLines.current.push(s.createPriceLine({ price: pos.entry_price, color: buy ? '#2962ff' : '#ff6d00', lineWidth: 1,
+        lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${buy ? 'Achat' : 'Vente'} ${pos.volume}` }))
+      if (pos.sl != null) posLines.current.push(s.createPriceLine({ price: pos.sl, color: '#ef5350', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'SL' }))
+      if (pos.tp != null) posLines.current.push(s.createPriceLine({ price: pos.tp, color: '#26a69a', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'TP' }))
+    }
+    redrawStrategies()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.simPositions])
 
   // ---- outils de dessin --------------------------------------------------------
   useEffect(() => { drawings.current?.setTool(p.tool) }, [p.tool])
@@ -361,6 +468,16 @@ export default function Chart(p: Props) {
           color: bt.won ? '#26a69a' : '#ef5350',
           text: bt.won ? '✓' : '✗',
         })
+      }
+    }
+    for (const pos of L.simPositions) {
+      if (pos.symbol !== view.current.symbol || pos.entry_time < first) continue
+      const buy = pos.side === 'buy'
+      m.push({ time: t(snap(pos.entry_time)), position: buy ? 'belowBar' : 'aboveBar', shape: buy ? 'arrowUp' : 'arrowDown',
+               color: buy ? '#2962ff' : '#ff6d00', text: `S ${buy ? 'achat' : 'vente'}` })
+      if (pos.status === 'closed' && pos.exit_time) {
+        m.push({ time: t(snap(pos.exit_time)), position: 'inBar', shape: 'circle', color: (pos.pnl ?? 0) >= 0 ? '#26a69a' : '#ef5350',
+                 text: `${(pos.pnl ?? 0) >= 0 ? '+' : ''}${(pos.pnl ?? 0).toFixed(2)}` })
       }
     }
     m.sort((a, b) => (a.time as number) - (b.time as number))
