@@ -28,7 +28,7 @@ log = logging.getLogger("portfolio")
 
 CAPITAL = float(os.getenv("PORTFOLIO_CAPITAL", "500"))
 RUN_HOUR_UTC = int(os.getenv("PORTFOLIO_RUN_HOUR_UTC", "22"))
-ENABLED = os.getenv("PORTFOLIO_PAPER", "1") == "1"
+ENABLED = os.getenv("PORTFOLIO_PAPER", "0") == "1"      # désactivé par défaut : à activer explicitement
 HISTORY_DAYS = 420               # historique nécessaire aux signaux (MM200, 7 fins de mois)
 UA = "Mozilla/5.0 (paper-portfolio)"
 
