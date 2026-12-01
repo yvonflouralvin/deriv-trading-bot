@@ -6,11 +6,13 @@ import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, type CommissionMode, type SimAccount, type SimLedger, type SimPosition, type SimSettings } from './api'
 import type { ChartHandle } from './Chart'
 import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, type IndicatorInstance } from './indicators'
+import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
 
 export type ToolboxTab = 'indicators' | 'objects' | 'trading'
 
 // ---- outils de dessin proposés --------------------------------------------------
 const OBJECT_TOOLS: { kind: DrawingKind; icon: string; label: string; group: string }[] = [
+  { kind: 'date-and-price-range', icon: '$', label: 'Mesure de gain ($)', group: 'Calcul' },
   { kind: 'trend-line', icon: '╱', label: 'Ligne de tendance', group: 'Lignes' },
   { kind: 'ray', icon: '↗', label: 'Rayon', group: 'Lignes' },
   { kind: 'extended-line', icon: '⟷', label: 'Ligne étendue', group: 'Lignes' },
@@ -38,11 +40,6 @@ const OBJECT_TOOLS: { kind: DrawingKind; icon: string; label: string; group: str
 ]
 const kindLabel = (k: string) => OBJECT_TOOLS.find((t) => t.kind === k)?.label ?? k
 
-// ---- caractéristiques des actifs (identiques au serveur : services/api/sim.py) ----
-const isForex = (s: string) => s.startsWith('frx') && s.length === 9
-const lotSize = (s: string) => (['frxXAUUSD', 'frxXAGUSD', 'frxXPTUSD', 'frxXPDUSD'].includes(s) ? 100 : isForex(s) ? 100_000 : 1)
-const pipSize = (s: string) => (isForex(s) && !s.startsWith('frxX') ? (s.endsWith('JPY') ? 0.01 : 0.0001) : 0.01)
-const usdFactor = (s: string, px: number) => (isForex(s) && s.slice(3, 6) === 'USD' ? 1 / px : 1)   // estimation (paires croisées ≈ 1)
 
 const money = (v: number | null | undefined) => (v == null ? '—' : `${v < 0 ? '−' : ''}${Math.abs(v).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $`)
 const fmtPx = (v: number | null | undefined) => (v == null ? '—' : v.toFixed(v >= 100 ? 3 : 5))
@@ -71,6 +68,11 @@ interface Props {
   onAccountId: (id: number | null) => void
   onSimPositions: (p: SimPosition[]) => void
   simSignal: number
+  measureLot: number
+  onMeasureLot: (v: number) => void
+  measureLots: Record<string, number>
+  onMeasureLots: (m: Record<string, number>) => void
+  fees: FeeModel | null
   onClose: () => void
 }
 
@@ -167,6 +169,11 @@ function ObjectsTab(p: Props) {
           </div>
         </div>
       ))}
+      <div className="tb-params">
+        <label><span>Lot des nouvelles mesures de gain</span>
+          <input type="number" min={0.01} step={0.01} value={p.measureLot}
+                 onChange={(e) => { const v = Number(e.target.value); if (v > 0) p.onMeasureLot(v) }} /></label>
+      </div>
       <div className="tb-row">
         <button className={p.magnet ? 'on' : ''} onClick={() => p.onMagnet(!p.magnet)}>🧲 Aimant {p.magnet ? 'activé' : 'désactivé'}</button>
         <span className="grow" />
@@ -176,15 +183,52 @@ function ObjectsTab(p: Props) {
       {p.drawings.length === 0 && <p className="muted">Aucun objet. Choisissez un outil puis cliquez sur le graphique.</p>}
       {p.drawings.map((d) => {
         const hidden = Boolean((d as { hidden?: boolean }).hidden)
+        const isMeasure = MEASURE_KINDS.has(d.kind)
         return (
-          <div key={d.id} className="tb-item">
-            <button className="grow left" title="Sélectionner sur le graphique" onClick={() => p.chart.current?.selectDrawing(d.id)}>{kindLabel(d.kind)}</button>
-            <button title={hidden ? 'Afficher' : 'Masquer'} onClick={() => p.chart.current?.setDrawingHidden(d.id, !hidden)}>{hidden ? '🚫' : '👁'}</button>
-            <button title="Supprimer" onClick={() => p.chart.current?.removeDrawing(d.id)}>🗑</button>
+          <div key={d.id}>
+            <div className="tb-item">
+              <button className="grow left" title="Sélectionner sur le graphique" onClick={() => p.chart.current?.selectDrawing(d.id)}>
+                {isMeasure ? 'Mesure de gain ($)' : kindLabel(d.kind)}
+              </button>
+              <button title={hidden ? 'Afficher' : 'Masquer'} onClick={() => p.chart.current?.setDrawingHidden(d.id, !hidden)}>{hidden ? '🚫' : '👁'}</button>
+              <button title="Supprimer" onClick={() => p.chart.current?.removeDrawing(d.id)}>🗑</button>
+            </div>
+            {isMeasure && <MeasureCard {...p} drawing={d} />}
           </div>
         )
       })}
     </>
+  )
+}
+
+// calculateur d'une mesure : « combien aurais-je gagné avec N lots ? »
+function MeasureCard(p: Props & { drawing: Drawing }) {
+  const pts = (p.drawing as { points?: { price: number }[] }).points ?? []
+  if (pts.length < 2) return null
+  const [p0, p1] = [pts[0].price, pts[1].price]
+  const lots = p.measureLots[p.drawing.id] ?? p.measureLot
+  const fees = p.fees ?? DERIV_FEES
+  const c = tradeCalc(p.symbol, p0, p1, lots, fees)
+  const up = p1 >= p0
+  return (
+    <div className="tb-card measure">
+      <div className="tb-params">
+        <label><span>Lot</span>
+          <input type="number" min={0.01} step={0.01} value={lots}
+                 onChange={(e) => { const v = Number(e.target.value); if (v > 0) p.onMeasureLots({ ...p.measureLots, [p.drawing.id]: v }) }} /></label>
+        <span className="muted small">{fmtPx(p0)} → {fmtPx(p1)} · {c.pips >= 0 ? '+' : ''}{c.pips.toFixed(1)} pips</span>
+      </div>
+      <table className="tb-table">
+        <tbody>
+          <tr><td>Si {up ? 'achat' : 'vente'} (sens du mouvement)</td><td className="up">{usd(Math.abs(c.gross))}</td><td>net {usd(up ? c.netBuy : c.netSell)}</td></tr>
+          <tr><td>Si {up ? 'vente' : 'achat'} (contre le mouvement)</td><td className="down">{usd(-Math.abs(c.gross))}</td><td>net {usd(up ? c.netSell : c.netBuy)}</td></tr>
+          <tr><td>Commission (aller-retour)</td><td colSpan={2}>{usd(-c.commission)}</td></tr>
+          <tr><td>Marge nécessaire (levier {fees.leverage})</td><td colSpan={2}>{usd(c.margin).replace('+', '')}</td></tr>
+          <tr><td>Valeur d'un pip</td><td colSpan={2}>{usd(c.pipValue).replace('+', '')}{c.approx ? ' (≈ paire croisée)' : ''}</td></tr>
+        </tbody>
+      </table>
+      <p className="muted small">Frais : {p.fees ? 'réglages du compte simulé sélectionné' : 'modèle Deriv (0,024 % du nominal), aucun compte sélectionné'}.</p>
+    </div>
   )
 }
 

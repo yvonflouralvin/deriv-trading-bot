@@ -3,6 +3,7 @@ import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimPosition, type Timeframe } from './api'
 import Chart, { type ActiveStrategy, type ChartHandle } from './Chart'
 import type { IndicatorInstance } from './indicators'
+import type { FeeModel } from './instruments'
 import Toolbox, { type ToolboxTab } from './Toolbox'
 import Sidebar from './Sidebar'
 import StrategiesPanel from './Strategies'
@@ -22,12 +23,15 @@ interface Prefs {
   toolbox: boolean
   toolboxTab: ToolboxTab
   simAccountId: number | null
+  measureLot: number
+  measureLots: Record<string, number>
 }
 type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrade[] }
 
 function loadPrefs(): Prefs {
   const def: Prefs = { symbol: 'R_100', tf: 60, strategies: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
-    indicators: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null }
+    indicators: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
+    measureLot: 0.1, measureLots: {} }
   try {
     return { ...def, ...JSON.parse(localStorage.getItem(PREFS) ?? '{}') }
   } catch {
@@ -76,6 +80,8 @@ export default function App() {
   const [simPositions, setSimPositions] = useState<SimPosition[]>([])
   const [simSignal, setSimSignal] = useState(0)
   const chartHandle = useRef<ChartHandle | null>(null)
+  const [acctFees, setAcctFees] = useState<{ id: number; fees: FeeModel } | null>(null)
+  const fees = acctFees && acctFees.id === prefs.simAccountId ? acctFees.fees : null
 
   const update = (patch: Partial<Prefs>) => setPrefs((p) => ({ ...p, ...patch }))
   useEffect(() => localStorage.setItem(PREFS, JSON.stringify(prefs)), [prefs])
@@ -105,6 +111,17 @@ export default function App() {
     const id = window.setInterval(poll, 5000)
     return () => window.clearInterval(id)
   }, [ready])
+
+  // réglages de frais du compte simulé sélectionné (pour les mesures de gain)
+  useEffect(() => {
+    if (ready !== 'ok' || prefs.simAccountId == null) return
+    const load = () => api.simAccount(prefs.simAccountId!).then((a) =>
+      setAcctFees({ id: a.id, fees: { leverage: a.leverage, commission_mode: a.commission_mode, commission_value: a.commission_value } }))
+      .catch(() => setAcctFees(null))
+    load()
+    const id = window.setInterval(load, 30_000)
+    return () => window.clearInterval(id)
+  }, [ready, prefs.simAccountId, simSignal])
 
   if (ready === 'loading') return <div className="center muted">Connexion…</div>
   if (ready === 'login') return <Login onDone={start} />
@@ -153,6 +170,9 @@ export default function App() {
           trendBand={prefs.trendBand}
           trendTfs={trendTfs}
           indicators={prefs.indicators}
+          measureLot={prefs.measureLot}
+          measureLots={prefs.measureLots}
+          fees={fees}
           simPositions={simPositions}
           handle={chartHandle}
           onDrawings={setDrawings}
@@ -171,6 +191,9 @@ export default function App() {
             drawings={drawings} chart={chartHandle} onClearDrawings={barProps.onClearDrawings}
             accountId={prefs.simAccountId} onAccountId={(simAccountId) => update({ simAccountId })}
             onSimPositions={setSimPositions} simSignal={simSignal}
+            measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
+            measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
+            fees={fees}
             onClose={() => update({ toolbox: false })}
           />
         )}

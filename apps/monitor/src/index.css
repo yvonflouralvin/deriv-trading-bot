@@ -262,3 +262,5 @@ button.sell:hover { background: #bf4400; }
 .tb-table { width: 100%; border-collapse: collapse; font-size: 11px; }
 .tb-table th, .tb-table td { padding: 3px 4px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
 .tb-table th { color: var(--muted); font-weight: normal; }
+.tb-card.measure { margin: 0 0 8px 10px; border-color: #2962ff55; }
+.tb-card.measure .tb-table td:first-child { white-space: normal; }

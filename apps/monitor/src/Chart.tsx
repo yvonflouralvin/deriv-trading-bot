@@ -22,6 +22,7 @@ import {
   api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimPosition, type Timeframe, type Trade, type TrendSeries,
 } from './api'
 import { indicatorDef, type IndicatorInstance } from './indicators'
+import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { STRATEGIES } from './strategies'
 
 /** commandes de la boîte à outils sur les objets dessinés */
@@ -51,6 +52,9 @@ interface Props {
   indicators: IndicatorInstance[]
   simPositions: SimPosition[]
   handle?: { current: ChartHandle | null }
+  measureLot: number
+  measureLots: Record<string, number>
+  fees: FeeModel | null
   onDrawings?: (list: readonly Drawing[]) => void
   onPrice?: (price: number) => void
   onSim?: () => void
@@ -101,7 +105,7 @@ export default function Chart(p: Props) {
     series.current = s
     markers.current = createSeriesMarkers(s, [])
 
-    const dm = new DrawingManager(c, s, { magnet: 'weak' })
+    const dm = new DrawingManager(c, s, { magnet: 'weak', formatLabel: measureLabel })
     drawings.current = dm
     let saveTimer: number | undefined
     dm.on('change', () => {
@@ -343,6 +347,17 @@ export default function Chart(p: Props) {
     tfs.forEach((tf, k) => ctx.fillText(label(tf), 4, gap + k * (rowH + gap) + rowH / 2))
     ctx.fillText('Align.', 4, gap + tfs.length * (rowH + gap) + rowH / 2)
   }
+
+  // ---- mesures de gain : l'étiquette de prix affiche aussi le gain en $ pour le lot choisi
+  function measureLabel(label: { id: string; text: string; kind: string; drawingId: string; price0?: number; price1?: number }) {
+    if (label.id !== 'price-range' || !MEASURE_KINDS.has(label.kind) || label.price0 == null || label.price1 == null) return undefined
+    const L = latest.current
+    const lots = L.measureLots[label.drawingId] ?? L.measureLot
+    const c = tradeCalc(view.current.symbol, label.price0, label.price1, lots, L.fees ?? undefined)
+    const net = label.price1 >= label.price0 ? c.netBuy : c.netSell
+    return `${label.text}  ·  ${lots} lot : ${usd(Math.abs(c.gross))} (net ${usd(net)})`
+  }
+  useEffect(() => { drawings.current?.setFormatLabel(measureLabel) }, [p.measureLot, p.measureLots, p.fees, p.symbol]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- indicateurs -------------------------------------------------------------
   useEffect(() => { renderIndicators() }, [p.indicators]) // eslint-disable-line react-hooks/exhaustive-deps
