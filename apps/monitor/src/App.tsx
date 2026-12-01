@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react'
-import type { DrawingKind } from 'lightweight-charts-drawing'
-import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type Timeframe } from './api'
-import Chart, { type ActiveStrategy } from './Chart'
+import { useEffect, useRef, useState } from 'react'
+import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
+import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimPosition, type Timeframe } from './api'
+import Chart, { type ActiveStrategy, type ChartHandle } from './Chart'
+import type { IndicatorInstance } from './indicators'
+import Toolbox, { type ToolboxTab } from './Toolbox'
 import Sidebar from './Sidebar'
 import StrategiesPanel from './Strategies'
 import TrendsPanel from './Trends'
@@ -16,11 +18,16 @@ interface Prefs {
   tab: 'watchlist' | 'trends' | 'strategies'
   showTrades: boolean
   trendBand: boolean
+  indicators: IndicatorInstance[]
+  toolbox: boolean
+  toolboxTab: ToolboxTab
+  simAccountId: number | null
 }
 type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrade[] }
 
 function loadPrefs(): Prefs {
-  const def: Prefs = { symbol: 'R_100', tf: 60, strategies: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true }
+  const def: Prefs = { symbol: 'R_100', tf: 60, strategies: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
+    indicators: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null }
   try {
     return { ...def, ...JSON.parse(localStorage.getItem(PREFS) ?? '{}') }
   } catch {
@@ -64,6 +71,11 @@ export default function App() {
   const [status, setStatus] = useState<Record<string, CollectorStatus>>({})
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   const [trendTfs, setTrendTfs] = useState<Timeframe[]>([])
+  const [drawings, setDrawings] = useState<readonly Drawing[]>([])
+  const [price, setPrice] = useState<number | null>(null)
+  const [simPositions, setSimPositions] = useState<SimPosition[]>([])
+  const [simSignal, setSimSignal] = useState(0)
+  const chartHandle = useRef<ChartHandle | null>(null)
 
   const update = (patch: Partial<Prefs>) => setPrefs((p) => ({ ...p, ...patch }))
   useEffect(() => localStorage.setItem(PREFS, JSON.stringify(prefs)), [prefs])
@@ -118,6 +130,8 @@ export default function App() {
                   title="Bande de tendance multi-timeframe sous le graphique">Tendances</button>
           <button className={prefs.showTrades ? 'on' : ''} onClick={() => update({ showTrades: !prefs.showTrades })}
                   title="Afficher les trades du moteur (P = paper, D = démo)">Trades du moteur</button>
+          <button className={prefs.toolbox ? 'on' : ''} onClick={() => update({ toolbox: !prefs.toolbox })}
+                  title="Indicateurs, objets et trading simulé">🧰 Boîte à outils</button>
           {overlay && (
             <span className="flag">
               {overlay.label} · {overlay.trades.length} trades
@@ -125,6 +139,7 @@ export default function App() {
             </span>
           )}
         </div>
+        <div className="chart-area">
         <Chart
           symbol={prefs.symbol}
           tf={prefs.tf}
@@ -137,10 +152,29 @@ export default function App() {
           showTrades={prefs.showTrades}
           trendBand={prefs.trendBand}
           trendTfs={trendTfs}
+          indicators={prefs.indicators}
+          simPositions={simPositions}
+          handle={chartHandle}
+          onDrawings={setDrawings}
+          onPrice={setPrice}
+          onSim={() => setSimSignal((n) => n + 1)}
           onToolDone={() => setTool(null)}
           onLive={setLive}
           onError={onError}
         />
+        {prefs.toolbox && (
+          <Toolbox
+            tab={prefs.toolboxTab} onTab={(toolboxTab) => update({ toolboxTab })}
+            symbol={prefs.symbol} price={price}
+            indicators={prefs.indicators} onIndicators={(indicators) => update({ indicators })}
+            tool={tool} onTool={setTool} magnet={prefs.magnet} onMagnet={(magnet) => update({ magnet })}
+            drawings={drawings} chart={chartHandle} onClearDrawings={barProps.onClearDrawings}
+            accountId={prefs.simAccountId} onAccountId={(simAccountId) => update({ simAccountId })}
+            onSimPositions={setSimPositions} simSignal={simSignal}
+            onClose={() => update({ toolbox: false })}
+          />
+        )}
+        </div>
       </main>
       <aside className="sidebar">
         <div className="tabs">

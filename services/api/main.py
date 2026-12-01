@@ -37,6 +37,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from sim import SimBook
+
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
 log = logging.getLogger("api")
@@ -67,12 +69,14 @@ class Hub:
             await self.conn.close()
 
     def _on_notify(self, _conn, _pid, _channel, payload: str):
-        if not self.clients:
+        if not self.clients and sim is None:
             return
         try:
             m = json.loads(payload)
         except ValueError:
             return
+        if sim is not None:
+            sim.on_tick(m["s"], m["q"], m["e"])
         for ws, sub in list(self.clients.items()):
             if sub.get("symbol") != m["s"]:
                 continue
@@ -93,6 +97,11 @@ class Hub:
             if sub.get("symbol") == ev.get("symbol"):
                 asyncio.create_task(self._send(ws, ev))
 
+    def broadcast_symbol(self, ev: dict):
+        for ws, sub in list(self.clients.items()):
+            if sub.get("symbol") == ev.get("symbol") or ev.get("type") == "sim":
+                asyncio.create_task(self._send(ws, ev))
+
     async def _send(self, ws: WebSocket, msg: dict):
         try:
             await ws.send_json(msg)
@@ -102,11 +111,12 @@ class Hub:
 
 hub = Hub()
 pool: asyncpg.Pool
+sim: SimBook | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global pool
+    global pool, sim
     delay = 2
     while True:
         try:
@@ -122,6 +132,8 @@ async def lifespan(_app: FastAPI):
             await con.execute(SCHEMA_FILE.read_text())
         finally:
             await con.execute("SELECT pg_advisory_unlock(424242)")
+    sim = SimBook(pool, hub.broadcast_symbol)
+    await sim.start()
     await hub.start()
     log.info("API prête")
     yield
@@ -652,3 +664,159 @@ async def portfolio(events: int = Query(50, ge=0, le=1000)):
             "positions": positions, "ordres_en_attente": book["pending"] if book else [],
             "mensuel": monthly, "historique": series.get("total", []),
             "journal": [{"d": r["d"].isoformat(), "type": r["kind"], **_js(r["payload"])} for r in evs]}
+
+
+
+# --------------------------------------------------------------------------- #
+# Trading simulé manuel (Monitor) — aucun ordre n'est envoyé à Deriv (voir sim.py)
+# --------------------------------------------------------------------------- #
+class SimAccountIn(BaseModel):
+    name: str = Field("Compte simulé", min_length=1, max_length=60)
+    balance: float = Field(500, gt=0, le=10_000_000)
+    leverage: float = Field(100, ge=1, le=3000)
+    commission_mode: Literal["pct", "per_lot", "none"] = "pct"
+    commission_value: float = Field(0.024, ge=0, le=100)
+    spread_pips: float = Field(0, ge=0, le=1000)
+    stop_out_level: float = Field(50, ge=0, le=1000)
+
+
+class SimAccountPatch(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=60)
+    leverage: float | None = Field(None, ge=1, le=3000)
+    commission_mode: Literal["pct", "per_lot", "none"] | None = None
+    commission_value: float | None = Field(None, ge=0, le=100)
+    spread_pips: float | None = Field(None, ge=0, le=1000)
+    stop_out_level: float | None = Field(None, ge=0, le=1000)
+
+
+class SimAmount(BaseModel):
+    amount: float = Field(ne=0, ge=-10_000_000, le=10_000_000)
+
+
+class SimReset(BaseModel):
+    balance: float = Field(500, gt=0, le=10_000_000)
+
+
+class SimOrderIn(BaseModel):
+    account_id: int
+    symbol: str = Field(min_length=1, max_length=40)
+    side: Literal["buy", "sell"]
+    volume: float = Field(gt=0, le=1000)
+    sl: float | None = Field(None, gt=0)
+    tp: float | None = Field(None, gt=0)
+
+
+class SimLevels(BaseModel):
+    sl: float | None = Field(None, gt=0)
+    tp: float | None = Field(None, gt=0)
+
+
+def _sim_err(e: Exception):
+    raise HTTPException(400, str(e))
+
+
+@app.get("/api/sim/accounts", dependencies=[Depends(auth)])
+async def sim_accounts():
+    async with pool.acquire() as con:
+        ids = [r["id"] for r in await con.fetch("SELECT id FROM sim_accounts ORDER BY id")]
+        return [await sim.summary(con, i) for i in ids]
+
+
+@app.post("/api/sim/accounts", dependencies=[Depends(auth)], status_code=201)
+async def sim_create_account(body: SimAccountIn):
+    async with pool.acquire() as con:
+        aid = await con.fetchval("""INSERT INTO sim_accounts(name, balance, initial_balance, leverage, commission_mode,
+                                    commission_value, spread_pips, stop_out_level) VALUES($1,$2,$2,$3,$4,$5,$6,$7) RETURNING id""",
+                                 body.name, body.balance, body.leverage, body.commission_mode, body.commission_value,
+                                 body.spread_pips, body.stop_out_level)
+        await con.execute("INSERT INTO sim_ledger(account_id, kind, amount, balance, note) VALUES($1,'deposit',$2,$2,'dépôt initial')",
+                          aid, body.balance)
+        return await sim.summary(con, aid)
+
+
+@app.get("/api/sim/accounts/{aid}", dependencies=[Depends(auth)])
+async def sim_account(aid: int):
+    async with pool.acquire() as con:
+        s = await sim.summary(con, aid)
+    if not s:
+        raise HTTPException(404, "Compte introuvable")
+    return s
+
+
+@app.patch("/api/sim/accounts/{aid}", dependencies=[Depends(auth)])
+async def sim_patch_account(aid: int, body: SimAccountPatch):
+    fields = {k: v for k, v in body.model_dump().items() if v is not None}
+    async with pool.acquire() as con:
+        if fields:
+            sets = ", ".join(f"{k} = ${i + 2}" for i, k in enumerate(fields))
+            await con.execute(f"UPDATE sim_accounts SET {sets} WHERE id=$1", aid, *fields.values())
+        s = await sim.summary(con, aid)
+    if not s:
+        raise HTTPException(404, "Compte introuvable")
+    return s
+
+
+@app.post("/api/sim/accounts/{aid}/deposit", dependencies=[Depends(auth)])
+async def sim_deposit(aid: int, body: SimAmount):
+    async with pool.acquire() as con:
+        bal = await con.fetchval("UPDATE sim_accounts SET balance = balance + $2 WHERE id=$1 RETURNING balance", aid, body.amount)
+        if bal is None:
+            raise HTTPException(404, "Compte introuvable")
+        await con.execute("INSERT INTO sim_ledger(account_id, kind, amount, balance, note) VALUES($1,$2,$3,$4,$5)",
+                          aid, "deposit" if body.amount > 0 else "withdrawal", body.amount, bal,
+                          "dépôt" if body.amount > 0 else "retrait")
+        return await sim.summary(con, aid)
+
+
+@app.post("/api/sim/accounts/{aid}/reset", dependencies=[Depends(auth)])
+async def sim_reset(aid: int, body: SimReset):
+    await sim.reset(aid, body.balance)
+    return await sim_account(aid)
+
+
+@app.get("/api/sim/accounts/{aid}/history", dependencies=[Depends(auth)])
+async def sim_history(aid: int, limit: int = Query(200, ge=1, le=5000)):
+    from sim import _pos_json
+    async with pool.acquire() as con:
+        pos = await con.fetch("SELECT * FROM sim_positions WHERE account_id=$1 AND status='closed' ORDER BY exit_time DESC LIMIT $2", aid, limit)
+        led = await con.fetch("SELECT * FROM sim_ledger WHERE account_id=$1 ORDER BY id DESC LIMIT $2", aid, limit)
+    return {"positions": [_pos_json(p) for p in pos],
+            "ledger": [{"id": r["id"], "ts": _epoch(r["ts"]), "kind": r["kind"], "amount": r["amount"], "balance": r["balance"],
+                        "note": r["note"], "position_id": r["position_id"]} for r in led]}
+
+
+@app.post("/api/sim/orders", dependencies=[Depends(auth)], status_code=201)
+async def sim_order(body: SimOrderIn):
+    try:
+        return await sim.open(body.account_id, body.symbol, body.side, body.volume, body.sl, body.tp)
+    except ValueError as e:
+        _sim_err(e)
+
+
+@app.patch("/api/sim/positions/{pid}", dependencies=[Depends(auth)])
+async def sim_modify(pid: int, body: SimLevels):
+    try:
+        return await sim.modify(pid, body.sl, body.tp)
+    except ValueError as e:
+        _sim_err(e)
+
+
+@app.post("/api/sim/positions/{pid}/close", dependencies=[Depends(auth)])
+async def sim_close(pid: int):
+    try:
+        out = await sim.close(pid, "manual")
+    except ValueError as e:
+        _sim_err(e)
+    if out is None:
+        raise HTTPException(404, "Position introuvable ou déjà clôturée")
+    return out
+
+
+@app.get("/api/sim/positions", dependencies=[Depends(auth)])
+async def sim_positions_for_symbol(symbol: str, account_id: int | None = None, limit: int = Query(200, ge=1, le=2000)):
+    """positions (ouvertes et clôturées) d'un actif, pour les afficher sur le graphique"""
+    from sim import _pos_json
+    async with pool.acquire() as con:
+        rows = await con.fetch("""SELECT * FROM sim_positions WHERE symbol=$1 AND ($2::int IS NULL OR account_id=$2)
+                                  ORDER BY id DESC LIMIT $3""", symbol, account_id, limit)
+    return [_pos_json(r) for r in rows]
