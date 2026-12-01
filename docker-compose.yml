@@ -72,6 +72,12 @@ services:
       TREND_TFS: ${TREND_TFS:-14400,3600,900}
     expose:
       - "8000"
+    # Alias UNIQUE : le monitor est aussi branché sur dokploy-network, où d'autres projets ont un
+    # service nommé « api ». nginx doit donc viser ce nom-ci (voir apps/monitor/nginx.conf).
+    networks:
+      default:
+        aliases:
+          - deriv-trading-api
 
   monitor:
     build:
