@@ -302,3 +302,14 @@ input.invalid { border-color: var(--down); }
 .card-top .fold .chev { display: inline-block; width: 12px; color: var(--muted); }
 .card-top .icon { background: none; border: none; padding: 0 4px; }
 .card label.check { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--text); }
+/* méthode 4 UT */
+.verdict { padding: 8px 10px; border-radius: 6px; background: var(--bg); margin: 6px 0; font-size: 13px; border-left: 3px solid var(--border); }
+.verdict.up { border-left-color: #26a69a; } .verdict.down { border-left-color: #ef5350; }
+.verdict.strong { background: rgba(38, 166, 154, 0.12); }
+.verdict.down.strong { background: rgba(239, 83, 80, 0.12); }
+.layers { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.layer { padding: 6px 8px; border-radius: 6px; background: var(--bg); display: flex; flex-direction: column; gap: 2px; }
+.layer.cur { outline: 1px solid #2962ff66; }
+.layer-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.layer-head button.link { background: none; border: none; padding: 0; color: #5b8def; font-weight: 600; }
+.tb-table button.link { background: none; border: none; padding: 0; color: #5b8def; font-weight: 600; text-align: left; }

@@ -23,6 +23,7 @@ import {
 } from './api'
 import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
+import type { MethodEvent } from './method'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
 
@@ -43,6 +44,7 @@ interface Props {
   tool: DrawingKind | null
   magnet: boolean
   hiddenSignals: number[]           // stratégies du moteur dont les trades ne sont pas affichés
+  methodEvents: MethodEvent[]       // méthode 4 UT : signaux de l'UT affichée
   clearToken: number
   overlay: { label: string; symbol: string; tf: number; trades: BacktestTrade[] } | null
   showTrades: boolean
@@ -539,7 +541,7 @@ export default function Chart(p: Props) {
   useEffect(() => { if (p.clearToken) drawings.current?.clear() }, [p.clearToken])
 
   // ---- stratégies --------------------------------------------------------------
-  useEffect(() => { redrawMarkers() }, [p.hiddenSignals, p.overlay, p.showTrades]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { redrawMarkers() }, [p.hiddenSignals, p.overlay, p.showTrades, p.methodEvents]) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Marqueurs : trades du moteur (sauf stratégies masquées), historique affiché à la demande, trades simulés. */
   function redrawMarkers() {
@@ -563,6 +565,17 @@ export default function Chart(p: Props) {
           text: label,
         })
       }
+    }
+    // méthode 4 UT : bougies (1D), figures (4h), replis / compressions (1h), déclencheurs RSI avec score (15m)
+    for (const e of L.methodEvents) {
+      if (e.tf !== tf || e.time < first) continue
+      const col = e.side === 'up' ? (e.strong || e.score == null ? '#26a69a' : '#26a69a99') : e.side === 'down' ? (e.strong || e.score == null ? '#ef5350' : '#ef535099') : '#ffb74d'
+      m.push({
+        time: t(e.time),
+        position: e.side === 'up' ? 'belowBar' : e.side === 'down' ? 'aboveBar' : 'inBar',
+        shape: e.side === 'up' ? 'arrowUp' : e.side === 'down' ? 'arrowDown' : 'circle',
+        color: col, text: e.strong ? `★ ${e.short}` : e.short, size: e.strong ? 2 : 1,
+      })
     }
     if (L.overlay && L.overlay.symbol === view.current.symbol && L.overlay.tf === tf) {
       for (const bt of L.overlay.trades) {
