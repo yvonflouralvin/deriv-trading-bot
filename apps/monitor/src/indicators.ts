@@ -42,6 +42,12 @@ export interface IndicatorInstance {
   params: Record<string, number>
   colors: string[]
   visible: boolean
+  tfs?: number[]          // unités de temps (secondes) où l'indicateur est affiché ; absent = toutes
+}
+
+/** Visible sur l'unité de temps `tf` ? (liste absente ou vide = toutes les UT) */
+export function shownOnTf(tfs: number[] | undefined, tf: number): boolean {
+  return !tfs || tfs.length === 0 || tfs.includes(tf)
 }
 
 // ---- briques de calcul ------------------------------------------------------
