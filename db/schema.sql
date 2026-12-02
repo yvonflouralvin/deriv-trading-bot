@@ -327,3 +327,24 @@ CREATE TABLE IF NOT EXISTS sim_ledger (
     position_id bigint
 );
 CREATE INDEX IF NOT EXISTS sim_ledger_account ON sim_ledger (account_id, id DESC);
+-- ordres différés du trading simulé (limite / stop)
+CREATE TABLE IF NOT EXISTS sim_orders (
+    id          bigserial PRIMARY KEY,
+    account_id  integer NOT NULL REFERENCES sim_accounts(id),
+    symbol      text NOT NULL,
+    side        text NOT NULL CHECK (side IN ('buy', 'sell')),
+    type        text NOT NULL CHECK (type IN ('limit', 'stop')),
+    price       double precision NOT NULL,
+    volume      double precision NOT NULL CHECK (volume > 0),
+    sl          double precision,
+    tp          double precision,
+    status      text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'filling', 'filled', 'cancelled', 'expired', 'rejected')),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    expires_at  timestamptz,
+    closed_at   timestamptz,
+    fill_price  double precision,
+    position_id bigint,
+    reason      text
+);
+CREATE INDEX IF NOT EXISTS sim_orders_pending ON sim_orders (symbol) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS sim_orders_account ON sim_orders (account_id, id DESC);

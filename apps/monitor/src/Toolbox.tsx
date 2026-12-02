@@ -3,7 +3,8 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
-import { api, type CommissionMode, type SimAccount, type SimLedger, type SimPosition, type SimSettings } from './api'
+import { api, type CommissionMode, type OrderType, type SimAccount, type SimLedger, type SimOrder, type SimPosition, type SimSettings } from './api'
+import NumberField from './NumberField'
 import type { ChartHandle } from './Chart'
 import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, type IndicatorInstance } from './indicators'
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
@@ -67,6 +68,7 @@ interface Props {
   accountId: number | null
   onAccountId: (id: number | null) => void
   onSimPositions: (p: SimPosition[]) => void
+  onSimOrders: (o: SimOrder[]) => void
   simSignal: number
   measureLot: number
   onMeasureLot: (v: number) => void
@@ -131,11 +133,8 @@ function IndicatorsTab(p: Props) {
               {d.params.map((pr) => (
                 <label key={pr.key}>
                   <span>{pr.label}</span>
-                  <input type="number" min={pr.min} max={pr.max} step={pr.step ?? 1} value={i.params[pr.key]}
-                         onChange={(e) => {
-                           const v = Number(e.target.value)
-                           if (Number.isFinite(v) && v >= pr.min && v <= pr.max) upd(i.uid, { params: { ...i.params, [pr.key]: v } })
-                         }} />
+                  <NumberField min={pr.min} max={pr.max} step={pr.step ?? 1} value={i.params[pr.key]}
+                               onChange={(v) => { if (v != null) upd(i.uid, { params: { ...i.params, [pr.key]: v } }) }} />
                 </label>
               ))}
               {i.colors.map((c, k) => (
@@ -171,8 +170,7 @@ function ObjectsTab(p: Props) {
       ))}
       <div className="tb-params">
         <label><span>Lot des nouvelles mesures de gain</span>
-          <input type="number" min={0.01} step={0.01} value={p.measureLot}
-                 onChange={(e) => { const v = Number(e.target.value); if (v > 0) p.onMeasureLot(v) }} /></label>
+          <NumberField min={0.01} max={1000} step={0.01} value={p.measureLot} onChange={(v) => { if (v != null && v > 0) p.onMeasureLot(v) }} /></label>
       </div>
       <div className="tb-row">
         <button className={p.magnet ? 'on' : ''} onClick={() => p.onMagnet(!p.magnet)}>🧲 Aimant {p.magnet ? 'activé' : 'désactivé'}</button>
@@ -214,8 +212,8 @@ function MeasureCard(p: Props & { drawing: Drawing }) {
     <div className="tb-card measure">
       <div className="tb-params">
         <label><span>Lot</span>
-          <input type="number" min={0.01} step={0.01} value={lots}
-                 onChange={(e) => { const v = Number(e.target.value); if (v > 0) p.onMeasureLots({ ...p.measureLots, [p.drawing.id]: v }) }} /></label>
+          <NumberField min={0.01} max={1000} step={0.01} value={lots}
+                       onChange={(v) => { if (v != null && v > 0) p.onMeasureLots({ ...p.measureLots, [p.drawing.id]: v }) }} /></label>
         <span className="muted small">{fmtPx(p0)} → {fmtPx(p1)} · {c.pips >= 0 ? '+' : ''}{c.pips.toFixed(1)} pips</span>
       </div>
       <table className="tb-table">
@@ -243,8 +241,12 @@ function TradingTab(p: Props) {
   const [hist, setHist] = useState<{ positions: SimPosition[]; ledger: SimLedger[] } | null>(null)
   const [view, setView] = useState<'ticket' | 'history' | 'settings' | 'new'>('ticket')
   const [volume, setVolume] = useState(0.01)
-  const [sl, setSl] = useState('')
-  const [tp, setTp] = useState('')
+  const [sl, setSl] = useState<number | null>(null)
+  const [tp, setTp] = useState<number | null>(null)
+  const [otype, setOtype] = useState<'market' | OrderType>('market')
+  const [oprice, setOprice] = useState<number | null>(null)
+  const [expiry, setExpiry] = useState<number | null>(null)
+  const [pending, setPending] = useState<SimOrder[]>([])
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const flash = (ok: boolean, text: string) => { setMsg({ ok, text }); window.setTimeout(() => setMsg(null), 5000) }
@@ -266,6 +268,7 @@ function TradingTab(p: Props) {
     const load = () => {
       api.simAccount(p.accountId!).then((a) => { if (!stop) setAcc(a) }).catch(() => {})
       api.simPositions(p.symbol, p.accountId!).then((l) => { if (!stop) p.onSimPositions(l) }).catch(() => {})
+      api.simPending(p.accountId!).then((l) => { if (!stop) { setPending(l); p.onSimOrders(l) } }).catch(() => {})
     }
     load()
     const id = window.setInterval(load, 2000)
@@ -273,8 +276,11 @@ function TradingTab(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.accountId, p.symbol, p.simSignal])
 
+  const [pastOrders, setPastOrders] = useState<SimOrder[]>([])
   useEffect(() => {
-    if (view === 'history' && p.accountId != null) api.simHistory(p.accountId).then(setHist).catch((e) => flash(false, errText(e)))
+    if (view !== 'history' || p.accountId == null) return
+    api.simHistory(p.accountId).then(setHist).catch((e) => flash(false, errText(e)))
+    api.simPending(p.accountId, undefined, true).then((l) => setPastOrders(l.filter((o) => o.status !== 'pending'))).catch(() => {})
   }, [view, p.accountId, p.simSignal])
 
   const px = p.price
@@ -289,14 +295,27 @@ function TradingTab(p: Props) {
   const ask = px == null ? null : px + spread / 2
   const bid = px == null ? null : px - spread / 2
 
+  const refreshOrders = async () => {
+    if (p.accountId == null) return
+    const l = await api.simPending(p.accountId)
+    setPending(l); p.onSimOrders(l)
+  }
   const order = async (side: 'buy' | 'sell') => {
     if (p.accountId == null) return
     setBusy(true)
     try {
-      const pos = await api.simOrder({ account_id: p.accountId, symbol: p.symbol, side, volume,
-        sl: sl ? Number(sl) : null, tp: tp ? Number(tp) : null })
+      if (otype !== 'market') {
+        if (oprice == null) throw new Error('Indiquez le prix de déclenchement de l’ordre.')
+        const o = await api.simPlace({ account_id: p.accountId, symbol: p.symbol, side, type: otype, price: oprice, volume,
+          sl, tp, expires_minutes: expiry })
+        flash(true, `Ordre ${o.label} ${o.volume} lot ${o.symbol} à ${fmtPx(o.price)} enregistré${o.expires_at ? ` (expire le ${new Date(o.expires_at * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })})` : ''}`)
+        setSl(null); setTp(null)
+        await refreshOrders()
+        return
+      }
+      const pos = await api.simOrder({ account_id: p.accountId, symbol: p.symbol, side, volume, sl, tp })
       flash(true, `${side === 'buy' ? 'Achat' : 'Vente'} ${pos.volume} lot ${pos.symbol} à ${fmtPx(pos.entry_price)} (commission ${money(pos.commission)})`)
-      setSl(''); setTp('')
+      setSl(null); setTp(null)
       setAcc(await api.simAccount(p.accountId))
       p.onSimPositions(await api.simPositions(p.symbol, p.accountId))
     } catch (e) { flash(false, errText(e)) } finally { setBusy(false) }
@@ -358,10 +377,32 @@ function TradingTab(p: Props) {
         <>
           <div className="tb-card">
             <div className="tb-card-head"><strong>{p.symbol}</strong><span className="grow" /><span className="muted small">prix {fmtPx(px)}</span></div>
+            <div className="tabs sub otype">
+              {(['market', 'limit', 'stop'] as const).map((t) => (
+                <button key={t} className={otype === t ? 'on' : ''} onClick={() => {
+                  setOtype(t)
+                  if (t !== 'market' && oprice == null && px != null) setOprice(Number(px.toFixed(px >= 100 ? 3 : 5)))
+                }}>{t === 'market' ? 'Au marché' : t === 'limit' ? 'Limite' : 'Stop'}</button>
+              ))}
+            </div>
+            <p className="muted small">
+              {otype === 'market' ? 'Exécuté tout de suite au prix actuel.'
+                : otype === 'limit' ? 'Achat limite : sous le prix actuel (acheter moins cher). Vente limite : au-dessus (vendre plus cher).'
+                : 'Achat stop : au-dessus du prix actuel (cassure à la hausse). Vente stop : en dessous (cassure à la baisse).'}
+            </p>
             <div className="tb-params">
-              <label><span>Volume (lots)</span><input type="number" min={0.01} step={0.01} value={volume} onChange={(e) => setVolume(Number(e.target.value))} /></label>
-              <label><span>Stop-loss (prix)</span><input type="number" step="any" placeholder="facultatif" value={sl} onChange={(e) => setSl(e.target.value)} /></label>
-              <label><span>Take-profit (prix)</span><input type="number" step="any" placeholder="facultatif" value={tp} onChange={(e) => setTp(e.target.value)} /></label>
+              {otype !== 'market' && <label><span>Prix de l’ordre</span><NumberField min={0} value={oprice} allowEmpty onChange={setOprice} /></label>}
+              <label><span>Volume (lots)</span><NumberField min={0.01} max={1000} step={0.01} value={volume} onChange={(v) => { if (v != null) setVolume(v) }} /></label>
+              <label><span>Stop-loss (prix)</span><NumberField min={0} value={sl} allowEmpty placeholder="facultatif" onChange={setSl} /></label>
+              <label><span>Take-profit (prix)</span><NumberField min={0} value={tp} allowEmpty placeholder="facultatif" onChange={setTp} /></label>
+              {otype !== 'market' && <label><span>Expiration</span>
+                <select value={expiry ?? ''} onChange={(e) => setExpiry(e.target.value ? Number(e.target.value) : null)}>
+                  <option value="">jamais (jusqu’à annulation)</option>
+                  <option value={60}>1 heure</option>
+                  <option value={240}>4 heures</option>
+                  <option value={1440}>1 jour</option>
+                  <option value={10080}>1 semaine</option>
+                </select></label>}
             </div>
             {est && (
               <p className="muted small">
@@ -370,10 +411,17 @@ function TradingTab(p: Props) {
               </p>
             )}
             <div className="tb-row">
-              <button className="sell" disabled={busy || bid == null} onClick={() => order('sell')}>Vendre<br /><small>{fmtPx(bid)}</small></button>
-              <button className="buy" disabled={busy || ask == null} onClick={() => order('buy')}>Acheter<br /><small>{fmtPx(ask)}</small></button>
+              <button className="sell" disabled={busy || bid == null} onClick={() => order('sell')}>
+                {otype === 'market' ? 'Vendre' : otype === 'limit' ? 'Vente limite' : 'Vente stop'}<br /><small>{fmtPx(otype === 'market' ? bid : oprice)}</small></button>
+              <button className="buy" disabled={busy || ask == null} onClick={() => order('buy')}>
+                {otype === 'market' ? 'Acheter' : otype === 'limit' ? 'Achat limite' : 'Achat stop'}<br /><small>{fmtPx(otype === 'market' ? ask : oprice)}</small></button>
             </div>
           </div>
+          <div className="tb-title">Ordres en attente ({pending.length})</div>
+          {pending.length === 0 && <p className="muted">Aucun ordre différé.</p>}
+          {pending.map((o) => <PendingRow key={o.id} o={o}
+            onCancel={async () => { try { await api.simCancelPending(o.id); flash(true, `Ordre ${o.label} annulé`); await refreshOrders() } catch (e) { flash(false, errText(e)) } }}
+            onSave={async (pr, s2, t2) => { try { await api.simModifyPending(o.id, pr, s2, t2); flash(true, 'Ordre modifié'); await refreshOrders() } catch (e) { flash(false, errText(e)) } }} />)}
           <div className="tb-title">Positions ouvertes ({mine.length})</div>
           {mine.length === 0 && <p className="muted">Aucune position ouverte.</p>}
           {mine.map((pos) => <PositionRow key={pos.id} pos={pos} onClose={() => closePos(pos.id)}
@@ -393,6 +441,21 @@ function TradingTab(p: Props) {
                   <td>{x.symbol}</td><td>{x.side === 'buy' ? 'achat' : 'vente'}</td><td>{x.volume}</td>
                   <td>{fmtPx(x.entry_price)} → {fmtPx(x.exit_price)}</td><td>{x.close_reason_label}</td>
                   <td className={(x.pnl ?? 0) >= 0 ? 'up' : 'down'}>{money(x.pnl)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="tb-title">Ordres différés passés</div>
+          <table className="tb-table">
+            <thead><tr><th>Date</th><th>Ordre</th><th>Lots</th><th>Prix</th><th>Statut</th></tr></thead>
+            <tbody>
+              {pastOrders.map((o) => (
+                <tr key={o.id}>
+                  <td>{o.closed_at ? new Date(o.closed_at * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : ''}</td>
+                  <td>{o.label} {o.symbol}</td><td>{o.volume}</td>
+                  <td>{fmtPx(o.price)}{o.fill_price != null ? ` → ${fmtPx(o.fill_price)}` : ''}</td>
+                  <td className={o.status === 'filled' ? 'up' : o.status === 'rejected' ? 'down' : 'muted'} title={o.reason ?? ''}>
+                    {{ filled: 'exécuté', cancelled: 'annulé', expired: 'expiré', rejected: 'rejeté', pending: 'en attente', filling: 'en cours' }[o.status]}</td>
                 </tr>
               ))}
             </tbody>
@@ -422,9 +485,9 @@ function TradingTab(p: Props) {
 }
 
 function PositionRow({ pos, onClose, onSave }: { pos: SimPosition; onClose: () => void; onSave: (sl: number | null, tp: number | null) => void }) {
-  const [sl, setSl] = useState(pos.sl?.toString() ?? '')
-  const [tp, setTp] = useState(pos.tp?.toString() ?? '')
-  const dirty = sl !== (pos.sl?.toString() ?? '') || tp !== (pos.tp?.toString() ?? '')
+  const [sl, setSl] = useState<number | null>(pos.sl)
+  const [tp, setTp] = useState<number | null>(pos.tp)
+  const dirty = sl !== pos.sl || tp !== pos.tp
   return (
     <div className="tb-card">
       <div className="tb-card-head">
@@ -435,9 +498,32 @@ function PositionRow({ pos, onClose, onSave }: { pos: SimPosition; onClose: () =
       </div>
       <p className="muted small">Entrée {fmtPx(pos.entry_price)} · actuel {fmtPx(pos.current_price)} · marge {money(pos.margin)} · commission {money(pos.commission)}</p>
       <div className="tb-params">
-        <label><span>SL</span><input type="number" step="any" value={sl} placeholder="aucun" onChange={(e) => setSl(e.target.value)} /></label>
-        <label><span>TP</span><input type="number" step="any" value={tp} placeholder="aucun" onChange={(e) => setTp(e.target.value)} /></label>
-        {dirty && <button className="primary" onClick={() => onSave(sl ? Number(sl) : null, tp ? Number(tp) : null)}>Enregistrer</button>}
+        <label><span>SL</span><NumberField min={0} value={sl} allowEmpty placeholder="aucun" onChange={setSl} /></label>
+        <label><span>TP</span><NumberField min={0} value={tp} allowEmpty placeholder="aucun" onChange={setTp} /></label>
+        {dirty && <button className="primary" onClick={() => onSave(sl, tp)}>Enregistrer</button>}
+      </div>
+    </div>
+  )
+}
+
+function PendingRow({ o, onCancel, onSave }: { o: SimOrder; onCancel: () => void; onSave: (price: number, sl: number | null, tp: number | null) => void }) {
+  const [price, setPrice] = useState<number | null>(o.price)
+  const [sl, setSl] = useState<number | null>(o.sl)
+  const [tp, setTp] = useState<number | null>(o.tp)
+  const dirty = price !== o.price || sl !== o.sl || tp !== o.tp
+  return (
+    <div className="tb-card pending">
+      <div className="tb-card-head">
+        <strong className={o.side === 'buy' ? 'buy-txt' : 'sell-txt'}>{o.label} {o.volume}</strong>
+        <span>{o.symbol}</span><span className="grow" />
+        <span className="muted small">{o.expires_at ? `expire ${new Date(o.expires_at * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}` : 'sans expiration'}</span>
+        <button title="Annuler l’ordre" onClick={onCancel}>✕</button>
+      </div>
+      <div className="tb-params">
+        <label><span>Prix</span><NumberField min={0} value={price} allowEmpty onChange={setPrice} /></label>
+        <label><span>SL</span><NumberField min={0} value={sl} allowEmpty placeholder="aucun" onChange={setSl} /></label>
+        <label><span>TP</span><NumberField min={0} value={tp} allowEmpty placeholder="aucun" onChange={setTp} /></label>
+        {dirty && price != null && <button className="primary" onClick={() => onSave(price, sl, tp)}>Enregistrer</button>}
       </div>
     </div>
   )
@@ -465,8 +551,8 @@ function AccountForm({ title, initial, withBalance, onSubmit, onCancel, msg }: {
       </div>
       <div className="tb-params">
         <label><span>Nom</span><input value={v.name} onChange={(e) => set('name', e.target.value)} /></label>
-        {withBalance && <label><span>Solde de départ ($)</span><input type="number" min={1} value={v.balance} onChange={(e) => set('balance', Number(e.target.value))} /></label>}
-        <label><span>Levier (1:x)</span><input type="number" min={1} max={3000} value={v.leverage} onChange={(e) => set('leverage', Number(e.target.value))} /></label>
+        {withBalance && <label><span>Solde de départ ($)</span><NumberField min={1} value={v.balance ?? 500} onChange={(x) => { if (x != null) set('balance', x) }} /></label>}
+        <label><span>Levier (1:x)</span><NumberField min={1} max={3000} step={1} value={v.leverage} onChange={(x) => { if (x != null) set('leverage', x) }} /></label>
         <label><span>Commission</span>
           <select value={v.commission_mode} onChange={(e) => set('commission_mode', e.target.value as CommissionMode)}>
             <option value="pct">% du nominal (à l'ouverture)</option>
@@ -474,9 +560,9 @@ function AccountForm({ title, initial, withBalance, onSubmit, onCancel, msg }: {
             <option value="none">aucune</option>
           </select></label>
         {v.commission_mode !== 'none' && <label><span>{v.commission_mode === 'pct' ? 'Taux (%)' : 'Montant ($/lot)'}</span>
-          <input type="number" min={0} step="any" value={v.commission_value} onChange={(e) => set('commission_value', Number(e.target.value))} /></label>}
-        <label><span>Spread simulé (pips)</span><input type="number" min={0} step="any" value={v.spread_pips} onChange={(e) => set('spread_pips', Number(e.target.value))} /></label>
-        <label><span>Liquidation sous (% de marge)</span><input type="number" min={0} value={v.stop_out_level} onChange={(e) => set('stop_out_level', Number(e.target.value))} /></label>
+          <NumberField min={0} value={v.commission_value} onChange={(x) => { if (x != null) set('commission_value', x) }} /></label>}
+        <label><span>Spread simulé (pips)</span><NumberField min={0} value={v.spread_pips} onChange={(x) => { if (x != null) set('spread_pips', x) }} /></label>
+        <label><span>Liquidation sous (% de marge)</span><NumberField min={0} value={v.stop_out_level} onChange={(x) => { if (x != null) set('stop_out_level', x) }} /></label>
       </div>
       <div className="tb-row">
         {onCancel && <button onClick={onCancel}>Annuler</button>}
@@ -495,12 +581,12 @@ function FundsForm({ acc, onDone, onError }: { acc: SimAccount; onDone: (a: SimA
     <div className="tb-card">
       <div className="tb-card-head"><strong>Fonds</strong></div>
       <div className="tb-params">
-        <label><span>Montant ($)</span><input type="number" value={amount} onChange={(e) => setAmount(Number(e.target.value))} /></label>
+        <label><span>Montant ($)</span><NumberField min={0} value={amount} onChange={(x) => { if (x != null) setAmount(x) }} /></label>
         <button onClick={() => api.simDeposit(acc.id, Math.abs(amount)).then((a) => onDone(a, `Dépôt de ${money(Math.abs(amount))}`)).catch(onError)}>Déposer</button>
         <button onClick={() => api.simDeposit(acc.id, -Math.abs(amount)).then((a) => onDone(a, `Retrait de ${money(Math.abs(amount))}`)).catch(onError)}>Retirer</button>
       </div>
       <div className="tb-params">
-        <label><span>Repartir avec ($)</span><input type="number" min={1} value={reset} onChange={(e) => setReset(Number(e.target.value))} /></label>
+        <label><span>Repartir avec ($)</span><NumberField min={1} value={reset} onChange={(x) => { if (x != null) setReset(x) }} /></label>
         <button className="danger" onClick={() => {
           if (window.confirm(`Clôturer toutes les positions et repartir avec ${money(reset)} ?`)) {
             api.simReset(acc.id, reset).then((a) => onDone(a, 'Compte réinitialisé')).catch(onError)

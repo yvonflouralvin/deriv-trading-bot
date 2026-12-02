@@ -19,7 +19,7 @@ import {
 } from 'lightweight-charts'
 import { DrawingManager, type Drawing, type DrawingKind } from 'lightweight-charts-drawing'
 import {
-  api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimPosition, type Timeframe, type Trade, type TrendSeries,
+  api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimOrder, type SimPosition, type Timeframe, type Trade, type TrendSeries,
 } from './api'
 import { indicatorDef, type IndicatorInstance } from './indicators'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
@@ -51,6 +51,8 @@ interface Props {
   trendTfs: Timeframe[]
   indicators: IndicatorInstance[]
   simPositions: SimPosition[]
+  simOrders: SimOrder[]
+  onSelection?: (ids: readonly string[]) => void
   handle?: { current: ChartHandle | null }
   measureLot: number
   measureLots: Record<string, number>
@@ -118,6 +120,7 @@ export default function Chart(p: Props) {
     })
     dm.on('tool', (kind) => { if (kind === null) latest.current.onToolDone() })
     dm.on('change', () => latest.current.onDrawings?.(dm.drawings()))
+    dm.on('selection', (ids) => latest.current.onSelection?.(ids))
     if (latest.current.handle) {
       latest.current.handle.current = {
         removeDrawing: (id) => dm.remove(id),
@@ -411,6 +414,11 @@ export default function Chart(p: Props) {
     if (!s) return
     posLines.current.forEach((l) => s.removePriceLine(l))
     posLines.current = []
+    for (const o of p.simOrders) {
+      if (o.status !== 'pending' || o.symbol !== view.current.symbol) continue
+      posLines.current.push(s.createPriceLine({ price: o.price, color: o.side === 'buy' ? '#82a7ff' : '#ff9e57', lineWidth: 1,
+        lineStyle: LineStyle.LargeDashed, axisLabelVisible: true, title: `${o.label} ${o.volume}` }))
+    }
     for (const pos of p.simPositions) {
       if (pos.status !== 'open' || pos.symbol !== view.current.symbol) continue
       const buy = pos.side === 'buy'
@@ -421,7 +429,7 @@ export default function Chart(p: Props) {
     }
     redrawStrategies()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.simPositions])
+  }, [p.simPositions, p.simOrders])
 
   // ---- outils de dessin --------------------------------------------------------
   useEffect(() => { drawings.current?.setTool(p.tool) }, [p.tool])

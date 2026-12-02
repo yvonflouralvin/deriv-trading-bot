@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
-import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimPosition, type Timeframe } from './api'
+import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimOrder, type SimPosition, type Timeframe } from './api'
 import Chart, { type ActiveStrategy, type ChartHandle } from './Chart'
 import type { IndicatorInstance } from './indicators'
-import type { FeeModel } from './instruments'
+import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
+import NumberField from './NumberField'
 import Toolbox, { type ToolboxTab } from './Toolbox'
 import Sidebar from './Sidebar'
 import StrategiesPanel from './Strategies'
@@ -78,6 +79,8 @@ export default function App() {
   const [drawings, setDrawings] = useState<readonly Drawing[]>([])
   const [price, setPrice] = useState<number | null>(null)
   const [simPositions, setSimPositions] = useState<SimPosition[]>([])
+  const [simOrders, setSimOrders] = useState<SimOrder[]>([])
+  const [selected, setSelected] = useState<readonly string[]>([])
   const [simSignal, setSimSignal] = useState(0)
   const chartHandle = useRef<ChartHandle | null>(null)
   const [acctFees, setAcctFees] = useState<{ id: number; fees: FeeModel } | null>(null)
@@ -174,6 +177,8 @@ export default function App() {
           measureLots={prefs.measureLots}
           fees={fees}
           simPositions={simPositions}
+          simOrders={simOrders}
+          onSelection={setSelected}
           handle={chartHandle}
           onDrawings={setDrawings}
           onPrice={setPrice}
@@ -182,6 +187,24 @@ export default function App() {
           onLive={setLive}
           onError={onError}
         />
+        {(() => {
+          const d = drawings.find((x) => selected.includes(x.id) && MEASURE_KINDS.has(x.kind))
+          const pts = (d as { points?: { price: number }[] } | undefined)?.points
+          if (!d || !pts || pts.length < 2) return null
+          const lots = prefs.measureLots[d.id] ?? prefs.measureLot
+          const c = tradeCalc(prefs.symbol, pts[0].price, pts[1].price, lots, fees ?? undefined)
+          const up = pts[1].price >= pts[0].price
+          return (
+            <div className="measure-float">
+              <strong>Mesure de gain</strong>
+              <label>Lot <NumberField min={0.01} max={1000} step={0.01} value={lots}
+                onChange={(v) => { if (v != null && v > 0) update({ measureLots: { ...prefs.measureLots, [d.id]: v } }) }} /></label>
+              <span>{c.pips >= 0 ? '+' : ''}{c.pips.toFixed(1)} pips</span>
+              <span className="up">{usd(Math.abs(c.gross))}</span>
+              <span className="muted">net {usd(up ? c.netBuy : c.netSell)} · commission {usd(-c.commission)} · marge {usd(c.margin).replace('+', '')}</span>
+            </div>
+          )
+        })()}
         {prefs.toolbox && (
           <Toolbox
             tab={prefs.toolboxTab} onTab={(toolboxTab) => update({ toolboxTab })}
@@ -190,7 +213,7 @@ export default function App() {
             tool={tool} onTool={setTool} magnet={prefs.magnet} onMagnet={(magnet) => update({ magnet })}
             drawings={drawings} chart={chartHandle} onClearDrawings={barProps.onClearDrawings}
             accountId={prefs.simAccountId} onAccountId={(simAccountId) => update({ simAccountId })}
-            onSimPositions={setSimPositions} simSignal={simSignal}
+            onSimPositions={setSimPositions} onSimOrders={setSimOrders} simSignal={simSignal}
             measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
             measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
             fees={fees}
