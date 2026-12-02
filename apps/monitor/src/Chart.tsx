@@ -79,6 +79,11 @@ export default function Chart(p: Props) {
   const lines = useRef<ISeriesApi<'Line'>[]>([])
   const indSeries = useRef<{ key: string; series: ISeriesApi<SeriesType>[] }>({ key: '', series: [] })
   const indFrame = useRef(0)
+  const lineOpts = useRef<string[]>([])            // options appliquées à chaque ligne de stratégie (éviter applyOptions inutiles)
+  const priceDec = useRef(0)                      // précision appliquée à l'axe des prix
+  const derivedTimer = useRef<number | undefined>(undefined)
+  const derivedLast = useRef(0)
+  const priceEmit = useRef(0)
   const posLines = useRef<IPriceLine[]>([])
   const zonesPrim = useRef<ZonesPrimitive | null>(null)
   const zonesKey = useRef('')
@@ -187,7 +192,10 @@ export default function Chart(p: Props) {
   function onLive(m: LiveMessage) {
     const v = view.current
     if (m.type === 'sim') { latest.current.onSim?.(); return }
-    if (m.type === 'tick' && m.symbol === v.symbol) latest.current.onPrice?.(m.price)
+    if (m.type === 'tick' && m.symbol === v.symbol) {
+      const now = performance.now()
+      if (now - priceEmit.current > 250) { priceEmit.current = now; latest.current.onPrice?.(m.price) }
+    }
     if (m.type === 'trade' && m.symbol === v.symbol) {
       trades.current.set(m.trade.id, m.trade)
       redrawStrategies()
@@ -200,8 +208,7 @@ export default function Chart(p: Props) {
     if (last && m.candle.time === last.time) b[b.length - 1] = m.candle
     else b.push(m.candle)
     series.current.update({ ...m.candle, time: t(m.candle.time) })
-    redrawStrategies()
-    scheduleIndicators()
+    scheduleDerived()
     scheduleBand()
     setLegend((cur) => (cur && cur.time !== m.candle.time ? cur : m.candle))
   }
@@ -215,6 +222,13 @@ export default function Chart(p: Props) {
     bars.current = []
     trades.current = new Map()
     trendData.current = null
+    // tout vider ensemble : des lignes (stratégies, indicateurs) gardant les dates de l'ancienne unité de temps pendant
+    // le chargement faisaient planter lightweight-charts au survol de la souris (« Value is null »)
+    window.clearTimeout(derivedTimer.current); derivedTimer.current = undefined
+    lines.current.forEach((l) => l.setData([]))
+    indSeries.current.series.forEach((x) => x.setData([]))
+    markers.current?.setMarkers([])
+    zonesPrim.current?.setZones([])
     series.current?.setData([])
     feed.current?.subscribe(p.symbol, p.tf)
     drawings.current?.setInterval(p.tfLabel)
@@ -225,9 +239,14 @@ export default function Chart(p: Props) {
         if (cancelled || !series.current) return
         bars.current = candles
         // précision de l'axe des prix adaptée à l'actif (ex. 5 décimales pour EUR/USD, 3 pour USD/JPY)
-        const dec = Math.min(8, Math.max(2, ...candles.slice(-200).map((b) => (String(b.close).split('.')[1] ?? '').length)))
-        series.current.applyOptions({ priceFormat: { type: 'price', precision: dec, minMove: 10 ** -dec } })
+        // (données d'abord : modifier les options d'une série vide pendant que la souris survole le graphique
+        //  provoquait l'erreur « Value is null » de lightweight-charts au changement d'unité de temps)
         series.current.setData(candles.map((b) => ({ ...b, time: t(b.time) })))
+        const dec = Math.min(8, Math.max(2, ...candles.slice(-200).map((b) => (String(b.close).split('.')[1] ?? '').length)))
+        if (candles.length && dec !== priceDec.current) {
+          priceDec.current = dec
+          series.current.applyOptions({ priceFormat: { type: 'price', precision: dec, minMove: 10 ** -dec } })
+        }
         chart.current?.timeScale().scrollToRealTime()
         setLegend(candles[candles.length - 1] ?? null)
         setCount(candles.length)
@@ -378,10 +397,19 @@ export default function Chart(p: Props) {
   // ---- indicateurs -------------------------------------------------------------
   useEffect(() => { renderIndicators() }, [p.indicators]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  function scheduleIndicators() {
-    cancelAnimationFrame(indFrame.current)
-    indFrame.current = requestAnimationFrame(() => renderIndicators())
+  /** stratégies, indicateurs et zones recalculés au plus une fois par seconde pendant le flux temps réel
+   *  (les recalculer à chaque tick sur des milliers de bougies bloquait le navigateur plusieurs secondes) */
+  function scheduleDerived() {
+    if (derivedTimer.current !== undefined) return
+    const wait = Math.max(0, 1000 - (performance.now() - derivedLast.current))
+    derivedTimer.current = window.setTimeout(() => {
+      derivedTimer.current = undefined
+      derivedLast.current = performance.now()
+      cancelAnimationFrame(indFrame.current)
+      indFrame.current = requestAnimationFrame(() => { redrawStrategies(); renderIndicators() })
+    }, wait)
   }
+  useEffect(() => () => window.clearTimeout(derivedTimer.current), [])
 
   function renderZones() {
     const L = latest.current
@@ -470,15 +498,22 @@ export default function Chart(p: Props) {
       return s ? [s.compute(bars.current, a.params)] : []
     })
     const wanted = out.flatMap((o) => o.lines)
-    while (lines.current.length > wanted.length) c.removeSeries(lines.current.pop()!)
+    while (lines.current.length > wanted.length) { c.removeSeries(lines.current.pop()!); lineOpts.current.pop() }
     while (lines.current.length < wanted.length) {
       lines.current.push(c.addSeries(LineSeries, {
         lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
       }))
+      lineOpts.current.push('')
     }
     wanted.forEach((l, i) => {
-      lines.current[i].applyOptions({ color: l.color, title: l.name })
       lines.current[i].setData(l.data.map((d) => ({ time: t(d.time), value: d.value })))
+      // applyOptions seulement si la couleur ou le nom change : l'appeler à chaque tick sur une ligne qui ne couvre pas
+      // la bougie survolée par la souris faisait planter lightweight-charts (« Value is null »)
+      const key = `${l.color}|${l.name}`
+      if (lineOpts.current[i] !== key) {
+        lineOpts.current[i] = key
+        lines.current[i].applyOptions({ color: l.color, title: l.name })
+      }
     })
     const tf = view.current.tf
     const first = bars.current[0]?.time ?? 0
