@@ -455,7 +455,8 @@ def _trade_out(r) -> dict:
 
 @app.get("/api/trades", dependencies=[Depends(auth)])
 async def list_trades(symbol: str | None = None, strategy_id: int | None = None, since: int | None = None,
-                      limit: int = Query(500, ge=1, le=5000)):
+                      before: int | None = None, limit: int = Query(500, ge=1, le=5000)):
+    """trades du moteur ; `before` (epoch) pour paginer vers les plus anciens"""
     async with pool.acquire() as con:
         rows = await con.fetch("""
             SELECT t.id, t.strategy_id, s.name AS strategy_name, t.mode, t.symbol, t.side, t.stake, t.payout,
@@ -464,7 +465,8 @@ async def list_trades(symbol: str | None = None, strategy_id: int | None = None,
             FROM trades t LEFT JOIN strategies s ON s.id = t.strategy_id
             WHERE ($1::text IS NULL OR t.symbol = $1) AND ($2::int IS NULL OR t.strategy_id = $2)
               AND ($3::bigint IS NULL OR t.entry_time >= to_timestamp($3))
-            ORDER BY t.entry_time DESC LIMIT $4""", symbol, strategy_id, since, limit)
+              AND ($5::bigint IS NULL OR t.entry_time < to_timestamp($5))
+            ORDER BY t.entry_time DESC LIMIT $4""", symbol, strategy_id, since, limit, before)
     return [_trade_out(r) for r in rows]
 
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import StrategyTrades from './StrategyTrades'
 import {
   api,
   type Backtest,
@@ -29,6 +30,7 @@ export default function StrategiesPanel(p: PanelProps) {
   const [kinds, setKinds] = useState<StrategyKind[]>([])
   const [editing, setEditing] = useState<StrategyRow | 'new' | null>(null)
   const [testing, setTesting] = useState<StrategyRow | null>(null)
+  const [history, setHistory] = useState<StrategyRow | null>(null)
 
   const refresh = () => api.strategies().then(setRows).catch(p.onError)
   useEffect(() => {
@@ -85,6 +87,7 @@ export default function StrategiesPanel(p: PanelProps) {
               </div>
               <div className="card-actions">
                 <button onClick={() => p.onFocus(s.symbol, s.tf)}>Voir</button>
+                <button onClick={() => setHistory(s)} title="Historique des trades et des signaux de cette stratégie">Trades</button>
                 <button onClick={() => setTesting(s)}>Backtest</button>
                 <button onClick={() => setEditing(s)}>Éditer</button>
                 <button onClick={() => remove(s)} title="Supprimer">🗑</button>
@@ -109,6 +112,18 @@ export default function StrategiesPanel(p: PanelProps) {
           timeframes={p.timeframes}
           onClose={() => setEditing(null)}
           onSaved={() => { setEditing(null); refresh() }}
+          onError={p.onError}
+        />
+      )}
+      {history && (
+        <StrategyTrades
+          strategy={history}
+          tfLabel={tfLabel(history.tf)}
+          onClose={() => setHistory(null)}
+          onShow={(label, trades) => {
+            p.onFocus(history.symbol, history.tf)
+            p.onOverlay({ label, symbol: history.symbol, tf: history.tf, trades })
+          }}
           onError={p.onError}
         />
       )}
@@ -423,7 +438,7 @@ function BacktestModal(p: BtProps) {
   )
 }
 
-function Stat({ label, value, sub, cls }: { label: string; value: string; sub?: string; cls?: string }) {
+export function Stat({ label, value, sub, cls }: { label: string; value: string; sub?: string; cls?: string }) {
   return (
     <div className="stat">
       <div className="muted small">{label}</div>
@@ -433,7 +448,7 @@ function Stat({ label, value, sub, cls }: { label: string; value: string; sub?: 
   )
 }
 
-function Equity({ points }: { points: [number, number][] }) {
+export function Equity({ points }: { points: [number, number][] }) {
   if (points.length < 2) return null
   const W = 560, H = 120, pad = 4
   const xs = points.map((p) => p[0]), ys = [0, ...points.map((p) => p[1])]

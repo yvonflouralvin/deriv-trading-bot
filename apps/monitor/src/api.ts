@@ -107,6 +107,18 @@ export interface Trade {
   error: string | null
 }
 
+export interface StrategySignal {
+  id: number
+  strategy_id: number
+  symbol: string
+  tf: number
+  candle_ts: number
+  side: 'CALL' | 'PUT'
+  price: number
+  action: string            // ex. « traded:paper », « skipped:limite de trades du jour atteinte »
+  created_at: number
+}
+
 export interface BacktestTrade {
   time: number
   side: 'CALL' | 'PUT'
@@ -311,10 +323,11 @@ export const api = {
   patchStrategy: (id: number, c: Partial<StrategyConfig>) =>
     call<StrategyRow>(`/strategies/${id}`, { method: 'PATCH', body: JSON.stringify(c) }),
   deleteStrategy: (id: number) => call(`/strategies/${id}`, { method: 'DELETE' }),
-  trades: (q: { symbol?: string; strategy_id?: number; since?: number; limit?: number }) =>
+  trades: (q: { symbol?: string; strategy_id?: number; since?: number; before?: number; limit?: number }) =>
     call<Trade[]>(`/trades?${new URLSearchParams(
       Object.entries(q).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]),
     )}`),
+  signals: (strategy_id: number, limit = 300) => call<StrategySignal[]>(`/signals?strategy_id=${strategy_id}&limit=${limit}`),
   runBacktest: (strategy_id: number, days: number) =>
     call<{ id: number }>('/backtests', { method: 'POST', body: JSON.stringify({ strategy_id, days }) }),
   backtests: (strategy_id: number) => call<Backtest[]>(`/backtests?strategy_id=${strategy_id}&limit=10`),

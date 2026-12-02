@@ -277,3 +277,11 @@ input.invalid { border-color: var(--down); }
 .tb-card.pending { border-style: dashed; }
 .warn { color: #ffb74d; }
 .tb-card.zones { border-color: #ffb74d55; }
+.trades-modal .filters select { flex: 1; }
+.trades-modal .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 8px 0; }
+.table-wrap { max-height: 45vh; overflow: auto; border: 1px solid var(--border); border-radius: 6px; margin: 6px 0; }
+.tb-table.trades th { position: sticky; top: 0; background: var(--panel); }
+.tb-table tr.clickable { cursor: pointer; }
+.tb-table tr.clickable:hover td { background: #2a2e3966; }
+.modal:has(.trades-modal) { width: min(960px, 96vw); }
+.trades-modal .stat-v { font-size: 15px; }
