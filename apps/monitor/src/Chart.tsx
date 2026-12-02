@@ -87,6 +87,7 @@ export default function Chart(p: Props) {
   const posLines = useRef<IPriceLine[]>([])
   const zonesPrim = useRef<ZonesPrimitive | null>(null)
   const zonesKey = useRef('')
+  const selectedIds = useRef<readonly string[]>([])     // objets sélectionnés (les mesures n'affichent leurs chiffres qu'au clic)
   const drawings = useRef<DrawingManager | null>(null)
   const feed = useRef<LiveFeed | null>(null)
   const bars = useRef<Candle[]>([])
@@ -133,7 +134,12 @@ export default function Chart(p: Props) {
     })
     dm.on('tool', (kind) => { if (kind === null) latest.current.onToolDone() })
     dm.on('change', () => latest.current.onDrawings?.(dm.drawings()))
-    dm.on('selection', (ids) => latest.current.onSelection?.(ids))
+    dm.on('selection', (ids) => {
+      selectedIds.current = ids
+      syncMeasureLabels()
+      dm.setFormatLabel(measureLabel)          // redessiner les étiquettes : chiffres affichés ou masqués
+      latest.current.onSelection?.(ids)
+    })
     if (latest.current.handle) {
       latest.current.handle.current = {
         removeDrawing: (id) => dm.remove(id),
@@ -266,6 +272,8 @@ export default function Chart(p: Props) {
         try {
           dm.clear()
           dm.importJSON(JSON.stringify(saved ?? []))
+          selectedIds.current = []
+          syncMeasureLabels()                 // anciennes mesures : chiffres masqués au repos
         } finally {
           v.importing = false
         }
@@ -384,8 +392,24 @@ export default function Chart(p: Props) {
   }
 
   // ---- mesures de gain : l'étiquette de prix affiche aussi le gain en $ pour le lot choisi
+  /** Mesures de gain : l'étiquette (chiffres + cadre) n'est affichée que pour la mesure sélectionnée. */
+  function syncMeasureLabels() {
+    const dm = drawings.current
+    if (!dm) return
+    for (const d of dm.drawings()) {
+      if (!MEASURE_KINDS.has(d.kind)) continue
+      const on = selectedIds.current.includes(d.id)
+      if ((d.style.showPriceRange ?? true) === on && (d.style.showBarsRange ?? true) === on && (d.style.showDateTimeRange ?? true) === on) continue
+      dm.update({ ...d, style: { ...d.style, showPriceRange: on, showPercentPriceRange: on, showPipsPriceRange: on,
+                                  showBarsRange: on, showDateTimeRange: on, showVolume: false } })
+    }
+  }
+
   function measureLabel(label: { id: string; text: string; kind: string; drawingId: string; price0?: number; price1?: number }) {
-    if (label.id !== 'price-range' || !MEASURE_KINDS.has(label.kind) || label.price0 == null || label.price1 == null) return undefined
+    if (!MEASURE_KINDS.has(label.kind)) return undefined
+    // au repos, une mesure n'affiche aucun chiffre : seulement quand on clique dessus (sélection)
+    if (!selectedIds.current.includes(label.drawingId)) return ''
+    if (label.id !== 'price-range' || label.price0 == null || label.price1 == null) return undefined
     const L = latest.current
     const lots = L.measureLots[label.drawingId] ?? L.measureLot
     const c = tradeCalc(view.current.symbol, label.price0, label.price1, lots, L.fees ?? undefined)
