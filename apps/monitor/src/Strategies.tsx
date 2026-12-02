@@ -23,6 +23,9 @@ interface PanelProps {
   onOverlay: (o: { label: string; symbol: string; tf: number; trades: BacktestTrade[] } | null) => void
   onError: (e: unknown) => void
   engineAlive: boolean | null
+  hiddenSignals: number[]
+  onHiddenSignals: (ids: number[]) => void
+  showTrades: boolean            // interrupteur général « Trades du moteur »
 }
 
 export default function StrategiesPanel(p: PanelProps) {
@@ -31,6 +34,11 @@ export default function StrategiesPanel(p: PanelProps) {
   const [editing, setEditing] = useState<StrategyRow | 'new' | null>(null)
   const [testing, setTesting] = useState<StrategyRow | null>(null)
   const [history, setHistory] = useState<StrategyRow | null>(null)
+  const [open, setOpen] = useState<Set<number>>(() => new Set())
+  const flipOpen = (id: number) => setOpen((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n })
+  const signalsShown = (id: number) => !p.hiddenSignals.includes(id)
+  const setSignals = (id: number, on: boolean) =>
+    p.onHiddenSignals(on ? p.hiddenSignals.filter((x) => x !== id) : [...p.hiddenSignals.filter((x) => x !== id), id])
 
   const refresh = () => api.strategies().then(setRows).catch(p.onError)
   useEffect(() => {
@@ -66,16 +74,24 @@ export default function StrategiesPanel(p: PanelProps) {
       <ul className="cards">
         {rows.map((s) => {
           const here = s.symbol === p.symbol
+          const isOpen = open.has(s.id)
+          const sig = signalsShown(s.id)
           return (
-            <li key={s.id} className={`card ${here ? 'here' : ''} ${s.enabled ? '' : 'off'}`}>
+            <li key={s.id} className={`card ${here ? 'here' : ''} ${s.enabled ? '' : 'off'} ${isOpen ? 'open' : 'folded'}`}>
               <div className="card-top">
                 <label className="switch" title={s.enabled ? 'Désactiver' : 'Activer'}>
                   <input type="checkbox" checked={s.enabled} onChange={() => toggle(s)} />
                   <span />
                 </label>
-                <strong className="grow">{s.name}</strong>
+                <button className="grow left fold" onClick={() => flipOpen(s.id)} title={isOpen ? 'Replier' : 'Voir le détail'}>
+                  <span className="chev">{isOpen ? '▾' : '▸'}</span> <strong>{s.name}</strong>
+                  <span className="muted small"> · {s.symbol} · {tfLabel(s.tf)}</span>
+                </button>
+                <button className="icon" title={sig ? 'Masquer ses signaux sur le graphique' : 'Afficher ses signaux sur le graphique'}
+                        onClick={() => setSignals(s.id, !sig)}>{sig ? '👁' : '🚫'}</button>
                 <span className={`badge ${s.mode}`}>{s.mode === 'demo' ? 'DÉMO' : 'PAPER'}</span>
               </div>
+              {isOpen && (<>
               <div className="muted small">
                 {s.kind_name ?? s.kind} · {s.symbol} · {tfLabel(s.tf)} · {s.duration} {UNITS[s.duration_unit]} · mise {s.stake}
               </div>
@@ -92,6 +108,12 @@ export default function StrategiesPanel(p: PanelProps) {
                 <button onClick={() => setEditing(s)}>Éditer</button>
                 <button onClick={() => remove(s)} title="Supprimer">🗑</button>
               </div>
+              <label className="check small">
+                <input type="checkbox" checked={sig} onChange={(e) => setSignals(s.id, e.target.checked)} />
+                Afficher ses signaux (trades) sur le graphique
+                {sig && !p.showTrades && <span className="warn"> — « Trades du moteur » est désactivé</span>}
+              </label>
+              </>)}
             </li>
           )
         })}

@@ -49,8 +49,6 @@ input:focus { outline: none; border-color: var(--accent); }
 .topbar .group { display: flex; align-items: center; gap: 2px; }
 .topbar .group + .group { border-left: 1px solid var(--border); padding-left: 12px; }
 .topbar .right { margin-left: auto; }
-.strategy { display: inline-flex; align-items: center; gap: 3px; margin-right: 6px; }
-.strategy input { width: 52px; padding: 3px 4px; }
 .drawbar {
   grid-area: draw; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 0;
   border-right: 1px solid var(--border); background: var(--panel); overflow-y: auto;
@@ -298,3 +296,9 @@ input.invalid { border-color: var(--down); }
 .tf-chips button.cur { font-weight: 700; }
 .tf-chips button.link { border: none; opacity: 1; color: #5b8def; background: none; }
 .tf-chips button.link:disabled { color: var(--muted); }
+/* stratégies : cartes repliables */
+.card.folded { padding-bottom: 6px; }
+.card-top .fold { background: none; border: none; padding: 0; text-align: left; color: inherit; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-top .fold .chev { display: inline-block; width: 12px; color: var(--muted); }
+.card-top .icon { background: none; border: none; padding: 0 4px; }
+.card label.check { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--text); }
