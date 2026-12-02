@@ -4,6 +4,7 @@ import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type Si
 import Chart, { type ActiveStrategy, type ChartHandle } from './Chart'
 import type { IndicatorInstance } from './indicators'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
+import { DEFAULT_ZONES, type Zone, type ZoneSettings } from './zones'
 import NumberField from './NumberField'
 import Toolbox, { type ToolboxTab } from './Toolbox'
 import Sidebar from './Sidebar'
@@ -26,15 +27,17 @@ interface Prefs {
   simAccountId: number | null
   measureLot: number
   measureLots: Record<string, number>
+  zones: ZoneSettings
 }
 type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrade[] }
 
 function loadPrefs(): Prefs {
   const def: Prefs = { symbol: 'R_100', tf: 60, strategies: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
     indicators: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
-    measureLot: 0.1, measureLots: {} }
+    measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES }
   try {
-    return { ...def, ...JSON.parse(localStorage.getItem(PREFS) ?? '{}') }
+    const saved = JSON.parse(localStorage.getItem(PREFS) ?? '{}')
+    return { ...def, ...saved, zones: { ...DEFAULT_ZONES, ...(saved.zones ?? {}) } }
   } catch {
     return def
   }
@@ -81,6 +84,7 @@ export default function App() {
   const [simPositions, setSimPositions] = useState<SimPosition[]>([])
   const [simOrders, setSimOrders] = useState<SimOrder[]>([])
   const [selected, setSelected] = useState<readonly string[]>([])
+  const [zones, setZones] = useState<Zone[]>([])
   const [simSignal, setSimSignal] = useState(0)
   const chartHandle = useRef<ChartHandle | null>(null)
   const [acctFees, setAcctFees] = useState<{ id: number; fees: FeeModel } | null>(null)
@@ -178,6 +182,8 @@ export default function App() {
           fees={fees}
           simPositions={simPositions}
           simOrders={simOrders}
+          zones={prefs.zones}
+          onZones={setZones}
           onSelection={setSelected}
           handle={chartHandle}
           onDrawings={setDrawings}
@@ -217,6 +223,7 @@ export default function App() {
             measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
             measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
             fees={fees}
+            zoneSettings={prefs.zones} onZoneSettings={(z) => update({ zones: z })} zones={zones}
             onClose={() => update({ toolbox: false })}
           />
         )}

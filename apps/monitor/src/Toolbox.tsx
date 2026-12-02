@@ -8,6 +8,7 @@ import NumberField from './NumberField'
 import type { ChartHandle } from './Chart'
 import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, type IndicatorInstance } from './indicators'
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
+import type { Zone, ZoneSettings } from './zones'
 
 export type ToolboxTab = 'indicators' | 'objects' | 'trading'
 
@@ -75,6 +76,9 @@ interface Props {
   measureLots: Record<string, number>
   onMeasureLots: (m: Record<string, number>) => void
   fees: FeeModel | null
+  zoneSettings: ZoneSettings
+  onZoneSettings: (z: ZoneSettings) => void
+  zones: Zone[]
   onClose: () => void
 }
 
@@ -116,6 +120,7 @@ function IndicatorsTab(p: Props) {
         <button className="primary" onClick={() => p.onIndicators([...p.indicators, newIndicator(pick)])}>+ Ajouter</button>
       </div>
       <p className="muted small">{indicatorDef(pick)?.description}</p>
+      <ZonesCard {...p} />
       {p.indicators.length === 0 && <p className="muted">Aucun indicateur sur le graphique.</p>}
       {p.indicators.map((i) => {
         const d = indicatorDef(i.id)
@@ -148,6 +153,56 @@ function IndicatorsTab(p: Props) {
         )
       })}
     </>
+  )
+}
+
+// zones de support / résistance détectées automatiquement
+function ZonesCard(p: Props) {
+  const z = p.zoneSettings
+  const set = (patch: Partial<ZoneSettings>) => p.onZoneSettings({ ...z, ...patch })
+  const pip = pipSize(p.symbol)
+  return (
+    <div className="tb-card zones">
+      <div className="tb-card-head">
+        <strong>Zones de support / résistance</strong><span className="grow" />
+        <button className={z.enabled ? 'on' : ''} onClick={() => set({ enabled: !z.enabled })}>{z.enabled ? 'Activées' : 'Désactivées'}</button>
+      </div>
+      <p className="muted small">Sommets et creux (pivots) regroupés en zones ; plus une zone est touchée (et récemment), plus elle est marquée.</p>
+      {z.enabled && (
+        <>
+          <div className="tb-params">
+            <label title="Bougies de chaque côté pour valider un sommet ou un creux (plus grand = zones plus importantes)"><span>Sensibilité (bougies)</span>
+              <NumberField min={2} max={50} step={1} value={z.pivot} onChange={(v) => { if (v != null) set({ pivot: Math.round(v) }) }} /></label>
+            <label title="Distance maximale entre deux touches d'une même zone, en multiples de l'ATR"><span>Largeur (× ATR)</span>
+              <NumberField min={0.1} max={5} step={0.1} value={z.tolAtr} onChange={(v) => { if (v != null) set({ tolAtr: v }) }} /></label>
+            <label><span>Touches minimum</span>
+              <NumberField min={1} max={20} step={1} value={z.minTouches} onChange={(v) => { if (v != null) set({ minTouches: Math.round(v) }) }} /></label>
+            <label><span>Nombre de zones</span>
+              <NumberField min={1} max={30} step={1} value={z.maxZones} onChange={(v) => { if (v != null) set({ maxZones: Math.round(v) }) }} /></label>
+            <label><span>Bougies analysées</span>
+              <NumberField min={100} max={5000} step={100} value={z.lookback} onChange={(v) => { if (v != null) set({ lookback: Math.round(v) }) }} /></label>
+          </div>
+          {p.zones.length === 0 && <p className="muted small">Aucune zone avec ces réglages (essayez une sensibilité plus faible ou plus de bougies).</p>}
+          {p.zones.length > 0 && (
+            <table className="tb-table">
+              <thead><tr><th>Zone</th><th>Prix</th><th>Touches</th><th>Distance</th><th /></tr></thead>
+              <tbody>
+                {p.zones.map((x, k) => (
+                  <tr key={k}>
+                    <td className={x.kind === 'support' ? 'up' : x.kind === 'resistance' ? 'down' : 'warn'}>
+                      {x.kind === 'support' ? 'Support' : x.kind === 'resistance' ? 'Résistance' : 'En test'}</td>
+                    <td>{fmtPx(x.low)} – {fmtPx(x.high)}</td>
+                    <td title={`${x.supports} creux, ${x.resists} sommets`}>{x.touches}</td>
+                    <td>{p.price == null ? '—' : `${(((x.kind === 'support' ? x.high : x.kind === 'resistance' ? x.low : p.price) - p.price) / pip).toFixed(0)} pips`}</td>
+                    <td><button title="Figer cette zone en rectangle modifiable (onglet Objets)" onClick={() => p.chart.current?.freezeZone(x)}>📌</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
+    </div>
   )
 }
 

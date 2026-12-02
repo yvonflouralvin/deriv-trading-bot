@@ -275,3 +275,5 @@ button.sell:hover { background: #bf4400; }
 input.invalid { border-color: var(--down); }
 .tabs.otype { margin: 4px 0; }
 .tb-card.pending { border-style: dashed; }
+.warn { color: #ffb74d; }
+.tb-card.zones { border-color: #ffb74d55; }
