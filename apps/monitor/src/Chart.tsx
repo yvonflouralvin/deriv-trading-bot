@@ -17,12 +17,13 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts'
-import { DrawingManager, type Drawing, type DrawingKind } from 'lightweight-charts-drawing'
+import { DrawingManager, buildNewDrawing, type Drawing, type DrawingKind } from 'lightweight-charts-drawing'
 import {
   api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimOrder, type SimPosition, type Timeframe, type Trade, type TrendSeries,
 } from './api'
 import { indicatorDef, type IndicatorInstance } from './indicators'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
+import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
 import { STRATEGIES } from './strategies'
 
 /** commandes de la boîte à outils sur les objets dessinés */
@@ -30,6 +31,7 @@ export interface ChartHandle {
   removeDrawing: (id: string) => void
   setDrawingHidden: (id: string, hidden: boolean) => void
   selectDrawing: (id: string) => void
+  freezeZone: (z: Zone) => void
 }
 
 export interface ActiveStrategy {
@@ -52,6 +54,8 @@ interface Props {
   indicators: IndicatorInstance[]
   simPositions: SimPosition[]
   simOrders: SimOrder[]
+  zones: ZoneSettings
+  onZones?: (z: Zone[]) => void
   onSelection?: (ids: readonly string[]) => void
   handle?: { current: ChartHandle | null }
   measureLot: number
@@ -76,6 +80,8 @@ export default function Chart(p: Props) {
   const indSeries = useRef<{ key: string; series: ISeriesApi<SeriesType>[] }>({ key: '', series: [] })
   const indFrame = useRef(0)
   const posLines = useRef<IPriceLine[]>([])
+  const zonesPrim = useRef<ZonesPrimitive | null>(null)
+  const zonesKey = useRef('')
   const drawings = useRef<DrawingManager | null>(null)
   const feed = useRef<LiveFeed | null>(null)
   const bars = useRef<Candle[]>([])
@@ -106,6 +112,8 @@ export default function Chart(p: Props) {
     chart.current = c
     series.current = s
     markers.current = createSeriesMarkers(s, [])
+    zonesPrim.current = new ZonesPrimitive()
+    s.attachPrimitive(zonesPrim.current)
 
     const dm = new DrawingManager(c, s, { magnet: 'weak', formatLabel: measureLabel })
     drawings.current = dm
@@ -126,6 +134,11 @@ export default function Chart(p: Props) {
         removeDrawing: (id) => dm.remove(id),
         setDrawingHidden: (id, hidden) => dm.setHidden(id, hidden),
         selectDrawing: (id) => dm.select([id]),
+        freezeZone: (z) => {
+          const last = bars.current[bars.current.length - 1]?.time ?? z.last
+          const nd = buildNewDrawing('rectangle', [{ time: t(z.first), price: z.high }, { time: t(last), price: z.low }])
+          if (nd) dm.add(nd)
+        },
       }
     }
 
@@ -370,7 +383,17 @@ export default function Chart(p: Props) {
     indFrame.current = requestAnimationFrame(() => renderIndicators())
   }
 
+  function renderZones() {
+    const L = latest.current
+    const z = L.zones.enabled ? detectZones(bars.current, L.zones) : []
+    zonesPrim.current?.setZones(z)
+    const key = JSON.stringify(z.map((x) => [x.low.toPrecision(6), x.high.toPrecision(6), x.touches, x.kind]))
+    if (key !== zonesKey.current) { zonesKey.current = key; L.onZones?.(z) }
+  }
+  useEffect(() => { renderZones() }, [p.zones]) // eslint-disable-line react-hooks/exhaustive-deps
+
   function renderIndicators() {
+    renderZones()
     const c = chart.current
     if (!c) return
     const list = latest.current.indicators.filter((i) => i.visible && indicatorDef(i.id))
