@@ -187,14 +187,15 @@ class Collector:
         for tf in TIMEFRAMES:
             async with self.pool.acquire() as con:
                 last = await con.fetchval(
-                    "SELECT extract(epoch FROM max(ts))::bigint FROM candles WHERE symbol=$1 AND tf=$2",
-                    symbol, tf)
+                    "SELECT extract(epoch FROM max(ts))::bigint FROM candles WHERE symbol=$1 AND tf=$2 "
+                    "AND (extract(epoch FROM ts)::bigint % tf) = 0", symbol, tf)
             tf_days = days if tf >= 300 else min(days, SHORT_TF_MAX_DAYS)
             wanted = now - max(tf_days * 86400, 300 * tf)
             got = 0
             if last:
                 # incrémental : on repart de la dernière bougie connue
-                got += await self.fetch_candles(symbol, tf, max(wanted, int(last)), now)
+                start = max(wanted, int(last))
+                got += await self.fetch_candles(symbol, tf, start - start % tf, now)   # début de période aligné
                 # historique plus ancien demandé (ex. passage de 7 à 365 jours) : une seule tentative
                 async with self.pool.acquire() as con:
                     first = await con.fetchval(
@@ -211,7 +212,8 @@ class Collector:
             async with self.pool.acquire() as con:
                 row = await con.fetchrow(
                     "SELECT extract(epoch FROM ts)::bigint AS ts, open, high, low, close FROM candles "
-                    "WHERE symbol=$1 AND tf=$2 ORDER BY ts DESC LIMIT 1", symbol, tf)
+                    "WHERE symbol=$1 AND tf=$2 AND (extract(epoch FROM ts)::bigint % tf) = 0 "
+                    "ORDER BY ts DESC LIMIT 1", symbol, tf)
             if row:
                 self.book.seed(symbol, tf, [row["ts"], row["open"], row["high"], row["low"], row["close"]])
             log.info("Historique %s %ss : %d bougies", symbol, tf, got)
@@ -226,9 +228,14 @@ class Collector:
             cs = resp.get("candles") or []
             if not cs:
                 break
+            # Deriv renvoie parfois (marché fermé ou peu actif + adjust_start_time) une « bougie » horodatée au
+            # moment de la demande au lieu du début de sa période : on n'enregistre que les bougies alignées.
+            aligned = [c for c in cs if int(c["epoch"]) % tf == 0]
+            if len(aligned) < len(cs):
+                log.debug("%s %ss : %d bougie(s) non alignée(s) ignorée(s)", symbol, tf, len(cs) - len(aligned))
             rows = [(symbol, tf, utc(c["epoch"]), float(c["open"]), float(c["high"]),
                      float(c["low"]), float(c["close"]))
-                    for c in cs if None not in (c.get("open"), c.get("high"), c.get("low"), c.get("close"))]
+                    for c in aligned if None not in (c.get("open"), c.get("high"), c.get("low"), c.get("close"))]
             async with self.pool.acquire() as con:
                 await upsert_candles(con, rows)
             total += len(rows)
