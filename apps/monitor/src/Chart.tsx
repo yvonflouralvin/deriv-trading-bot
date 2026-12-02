@@ -95,7 +95,8 @@ export default function Chart(p: Props) {
   const trendData = useRef<TrendSeries | null>(null)
   const band = useRef<HTMLCanvasElement>(null)
   const bandFrame = useRef(0)
-  const view = useRef({ symbol: p.symbol, tf: p.tf, loading: false, exhausted: false, importing: false })
+  // gen : numéro du chargement en cours (incrémenté à chaque changement d'actif / d'UT) ; ready : bougies initiales reçues
+  const view = useRef({ symbol: p.symbol, tf: p.tf, loading: false, exhausted: false, importing: false, gen: 0, ready: false })
   const latest = useRef(p)
   latest.current = p
   const [legend, setLegend] = useState<Candle | null>(null)
@@ -161,12 +162,17 @@ export default function Chart(p: Props) {
     // Charger plus d'historique quand on fait défiler vers la gauche
     c.timeScale().subscribeVisibleLogicalRangeChange((range) => {
       const v = view.current
-      if (!range || range.from > 30 || v.loading || v.exhausted || !bars.current.length) return
+      // pas avant la fin du chargement initial : sinon un tick arrivé entre-temps (1 seule bougie à l'écran) déclenchait
+      // ce chargement, et ses bougies étaient ensuite recollées devant les bougies chargées → doublons, désordre,
+      // « Value is null » et bougies perdues
+      if (!range || range.from > 30 || !v.ready || v.loading || v.exhausted || !bars.current.length) return
       v.loading = true
-      const { symbol, tf } = v
-      api.candles(symbol, tf, bars.current[0].time)
-        .then((older) => {
-          if (symbol !== view.current.symbol || tf !== view.current.tf) return
+      const { gen } = v
+      const first = bars.current[0].time
+      api.candles(v.symbol, v.tf, first)
+        .then((got) => {
+          if (gen !== view.current.gen || bars.current[0]?.time !== first) return     // vue changée entre-temps
+          const older = cleanBars(got).filter((b) => b.time < first)
           if (!older.length) { v.exhausted = true; return }
           bars.current = [...older, ...bars.current]
           s.setData(bars.current.map((b) => ({ ...b, time: t(b.time) })))
@@ -194,6 +200,17 @@ export default function Chart(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  /** Bougies triées par date, sans doublon (la dernière version d'une bougie l'emporte). lightweight-charts ne le
+   *  vérifie pas en production : des données en désordre faisaient planter le dessin plus tard (« Value is null »). */
+  function cleanBars(list: Candle[]): Candle[] {
+    let ok = true
+    for (let i = 1; i < list.length && ok; i++) ok = list[i].time > list[i - 1].time
+    if (ok) return list
+    const byTime = new Map<number, Candle>()
+    for (const b of list) byTime.set(b.time, b)
+    return [...byTime.values()].sort((a, b) => a.time - b.time)
+  }
+
   // ---- temps réel ----------------------------------------------------------
   function onLive(m: LiveMessage) {
     const v = view.current
@@ -207,7 +224,8 @@ export default function Chart(p: Props) {
       redrawStrategies()
       return
     }
-    if (m.type !== 'candle' || m.symbol !== v.symbol || m.tf !== v.tf || !series.current) return
+    // pendant le chargement initial, ignorer les bougies en direct : les bougies chargées les contiennent déjà
+    if (m.type !== 'candle' || m.symbol !== v.symbol || m.tf !== v.tf || !v.ready || !series.current) return
     const b = bars.current
     const last = b[b.length - 1]
     if (last && m.candle.time < last.time) return
@@ -225,6 +243,10 @@ export default function Chart(p: Props) {
     v.symbol = p.symbol
     v.tf = p.tf
     v.exhausted = false
+    v.gen += 1
+    v.ready = false
+    v.loading = false
+    const gen = v.gen
     bars.current = []
     trades.current = new Map()
     trendData.current = null
@@ -242,7 +264,8 @@ export default function Chart(p: Props) {
 
     Promise.all([api.candles(p.symbol, p.tf), api.drawings(p.symbol)])
       .then(([candles, saved]) => {
-        if (cancelled || !series.current) return
+        if (cancelled || gen !== v.gen || !series.current) return
+        candles = cleanBars(candles)
         bars.current = candles
         // précision de l'axe des prix adaptée à l'actif (ex. 5 décimales pour EUR/USD, 3 pour USD/JPY)
         // (données d'abord : modifier les options d'une série vide pendant que la souris survole le graphique
@@ -254,6 +277,9 @@ export default function Chart(p: Props) {
           series.current.applyOptions({ priceFormat: { type: 'price', precision: dec, minMove: 10 ** -dec } })
         }
         chart.current?.timeScale().scrollToRealTime()
+        // prêt seulement après le retour à droite : l'ancienne position (défilée à gauche) aurait relancé un
+        // chargement d'historique inutile
+        requestAnimationFrame(() => { if (gen === v.gen) v.ready = true })
         setLegend(candles[candles.length - 1] ?? null)
         setCount(candles.length)
         redrawStrategies()
