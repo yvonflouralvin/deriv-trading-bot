@@ -59,6 +59,7 @@ class AnalysisService:
                 SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
                 WHERE symbol=$1 AND tf=$2 AND ts + make_interval(secs => $2) <= to_timestamp($3)
                   AND ($4::bigint IS NULL OR ts >= to_timestamp($4))
+                  AND (extract(epoch FROM ts)::bigint % tf) = 0   -- bougies alignées uniquement (voir collector.fetch_candles)
                 ORDER BY ts""", symbol, tf, now, None if full else last - INCREMENTAL_BARS * tf)
             if not rows or (last is not None and rows[-1]["t"] <= last):
                 return 0
@@ -114,7 +115,7 @@ class AnalysisService:
                 for tf in tfs:
                     rows = await con.fetch("""
                         SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
-                        WHERE symbol=$1 AND tf=$2 AND ts >= to_timestamp($3)
+                        WHERE symbol=$1 AND tf=$2 AND ts >= to_timestamp($3) AND (extract(epoch FROM ts)::bigint % tf) = 0
                           AND ts + make_interval(secs => $2) <= to_timestamp($4) ORDER BY ts""",
                         sym, tf, start - warm_bars * tf, end)
                     d[tf] = _bars(rows)

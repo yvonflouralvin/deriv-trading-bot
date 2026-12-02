@@ -30,7 +30,7 @@ la dernière bougie déjà clôturée.
 from bisect import bisect_right
 from dataclasses import dataclass
 
-VERSION = 2
+VERSION = 3   # 3 : recalcul sans les bougies non alignées (incident collecteur du 24-27/11/2026)
 
 
 @dataclass(frozen=True)

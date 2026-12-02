@@ -210,7 +210,7 @@ class Engine:
         async with self.pool.acquire() as con:
             rows = await con.fetch("""
                 SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
-                WHERE symbol=$1 AND tf=$2 AND ts <= to_timestamp($3) ORDER BY ts DESC LIMIT $4""",
+                WHERE symbol=$1 AND tf=$2 AND ts <= to_timestamp($3) AND (extract(epoch FROM ts)::bigint % tf) = 0 ORDER BY ts DESC LIMIT $4""",
                 key[0], key[1], closed_ts, need)
         bars = [Bar(r["t"], r["open"], r["high"], r["low"], r["close"]) for r in reversed(rows)]
         if not bars or bars[-1].time != closed_ts:
@@ -408,7 +408,7 @@ class Engine:
             warm = impl.warmup(params) * 3 * bt["tf"]
             rows = await con.fetch("""
                 SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
-                WHERE symbol=$1 AND tf=$2 AND ts >= to_timestamp($3) AND ts < to_timestamp($4) ORDER BY ts""",
+                WHERE symbol=$1 AND tf=$2 AND ts >= to_timestamp($3) AND ts < to_timestamp($4) AND (extract(epoch FROM ts)::bigint % tf) = 0 ORDER BY ts""",
                 bt["symbol"], bt["tf"], start - warm, end)
             bars = [Bar(r["t"], r["open"], r["high"], r["low"], r["close"]) for r in rows]
             margin = backtest.duration_seconds(bt["duration"], bt["duration_unit"], bt["symbol"]) + bt["tf"] + 120
@@ -421,7 +421,7 @@ class Engine:
                 source = backtest.TickSource([r["t"] for r in ticks], [r["quote"] for r in ticks])
             else:
                 m1 = await con.fetch("""SELECT extract(epoch FROM ts)::bigint AS t, close FROM candles
-                    WHERE symbol=$1 AND tf=60 AND ts >= to_timestamp($2) AND ts < to_timestamp($3) ORDER BY ts""",
+                    WHERE symbol=$1 AND tf=60 AND ts >= to_timestamp($2) AND ts < to_timestamp($3) AND (extract(epoch FROM ts)::bigint % tf) = 0 ORDER BY ts""",
                     bt["symbol"], start - 120, end + margin)
                 source = backtest.CandleSource([r["t"] for r in m1], [r["close"] for r in m1])
         cfg = backtest.Config(bt["symbol"], bt["tf"], bt["stake"], bt["payout_ratio"], bt["duration"], bt["duration_unit"])

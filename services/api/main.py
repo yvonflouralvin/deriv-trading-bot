@@ -256,6 +256,7 @@ async def candles(symbol: str, tf: int = 60, limit: int = Query(1000, ge=1, le=5
         rows = await con.fetch("""
             SELECT extract(epoch FROM ts)::bigint AS time, open, high, low, close FROM candles
             WHERE symbol = $1 AND tf = $2 AND ($3::bigint IS NULL OR ts < to_timestamp($3))
+              AND (extract(epoch FROM ts)::bigint % tf) = 0   -- bougies alignées uniquement
             ORDER BY ts DESC LIMIT $4""", symbol, tf, before, limit)
     return [dict(r) for r in reversed(rows)]
 
