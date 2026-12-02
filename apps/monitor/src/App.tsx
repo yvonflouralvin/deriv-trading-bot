@@ -214,7 +214,7 @@ export default function App() {
         {prefs.toolbox && (
           <Toolbox
             tab={prefs.toolboxTab} onTab={(toolboxTab) => update({ toolboxTab })}
-            symbol={prefs.symbol} price={price}
+            symbol={prefs.symbol} tf={prefs.tf} timeframes={timeframes} price={price}
             indicators={prefs.indicators} onIndicators={(indicators) => update({ indicators })}
             tool={tool} onTool={setTool} magnet={prefs.magnet} onMagnet={(magnet) => update({ magnet })}
             drawings={drawings} chart={chartHandle} onClearDrawings={barProps.onClearDrawings}

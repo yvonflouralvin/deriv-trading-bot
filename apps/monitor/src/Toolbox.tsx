@@ -3,10 +3,11 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
-import { api, type CommissionMode, type OrderType, type SimAccount, type SimLedger, type SimOrder, type SimPosition, type SimSettings } from './api'
+import { api, type Timeframe, type CommissionMode, type OrderType, type SimAccount, type SimLedger, type SimOrder, type SimPosition, type SimSettings } from './api'
 import NumberField from './NumberField'
 import type { ChartHandle } from './Chart'
-import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, type IndicatorInstance } from './indicators'
+import { drawingTfs } from './drawingVis'
+import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
 import type { Zone, ZoneSettings } from './zones'
 
@@ -56,6 +57,8 @@ interface Props {
   tab: ToolboxTab
   onTab: (t: ToolboxTab) => void
   symbol: string
+  tf: number
+  timeframes: Timeframe[]
   price: number | null
   indicators: IndicatorInstance[]
   onIndicators: (l: IndicatorInstance[]) => void
@@ -103,8 +106,46 @@ export default function Toolbox(p: Props) {
 }
 
 // =============================================================================== indicateurs
+// ---- éléments communs : ligne repliable + choix des unités de temps ------------------------------------
+function useOpen() {
+  const [open, setOpen] = useState<Set<string>>(() => new Set())
+  const toggle = (id: string) => setOpen((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n })
+  return [open, toggle] as const
+}
+
+/** Résumé des UT : « toutes les UT » ou « 1h · 4h » */
+function tfSummary(tfs: number[] | undefined, timeframes: Timeframe[]) {
+  if (!tfs || tfs.length === 0 || tfs.length >= timeframes.length) return 'toutes les UT'
+  return timeframes.filter((t) => tfs.includes(t.tf)).map((t) => t.label).join(' · ')
+}
+
+/** Cases à cocher des unités de temps où l'élément est visible (aucune restriction = toutes). */
+function TfPicker({ value, timeframes, current, onChange }: { value: number[] | undefined; timeframes: Timeframe[]; current: number; onChange: (v: number[] | null) => void }) {
+  const all = !value || value.length === 0
+  const has = (tf: number) => all || value!.includes(tf)
+  const flip = (tf: number) => {
+    const next = timeframes.map((t) => t.tf).filter((x) => (x === tf ? !has(x) : has(x)))
+    if (next.length === 0) return                        // au moins une UT
+    onChange(next.length === timeframes.length ? null : next)
+  }
+  return (
+    <div className="tf-picker">
+      <span className="muted small">Visible sur</span>
+      <div className="tf-chips">
+        {timeframes.map((t) => (
+          <button key={t.tf} className={`${has(t.tf) ? 'on' : ''} ${t.tf === current ? 'cur' : ''}`}
+                  title={t.tf === current ? 'Unité de temps affichée' : undefined} onClick={() => flip(t.tf)}>{t.label}</button>
+        ))}
+        <button className="link" disabled={all} onClick={() => onChange(null)}>Toutes</button>
+        <button className="link" title="Seulement l'unité de temps affichée" onClick={() => onChange([current])}>Celle-ci</button>
+      </div>
+    </div>
+  )
+}
+
 function IndicatorsTab(p: Props) {
   const [pick, setPick] = useState(INDICATORS[0].id)
+  const [open, toggle] = useOpen()
   const upd = (uid: string, patch: Partial<IndicatorInstance>) => p.onIndicators(p.indicators.map((i) => (i.uid === uid ? { ...i, ...patch } : i)))
   return (
     <>
@@ -117,23 +158,30 @@ function IndicatorsTab(p: Props) {
             {INDICATORS.filter((d) => d.placement === 'pane').map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </optgroup>
         </select>
-        <button className="primary" onClick={() => p.onIndicators([...p.indicators, newIndicator(pick)])}>+ Ajouter</button>
+        <button className="primary" onClick={() => { const n = newIndicator(pick); p.onIndicators([...p.indicators, n]); toggle(n.uid) }}>+ Ajouter</button>
       </div>
       <p className="muted small">{indicatorDef(pick)?.description}</p>
       <ZonesCard {...p} />
+      <div className="tb-title">Indicateurs ajoutés ({p.indicators.length})</div>
       {p.indicators.length === 0 && <p className="muted">Aucun indicateur sur le graphique.</p>}
       {p.indicators.map((i) => {
         const d = indicatorDef(i.id)
         if (!d) return null
+        const isOpen = open.has(i.uid)
+        const here = shownOnTf(i.tfs, p.tf)
         return (
-          <div key={i.uid} className="tb-card">
-            <div className="tb-card-head">
-              <strong>{indicatorLabel(i)}</strong>
-              <span className="muted small">{d.placement === 'overlay' ? 'graphique' : 'panneau'}</span>
-              <span className="grow" />
+          <div key={i.uid} className={`tb-acc ${isOpen ? 'open' : ''} ${i.visible && here ? '' : 'dim'}`}>
+            <div className="tb-item">
+              <button className="grow left" onClick={() => toggle(i.uid)} title={isOpen ? 'Replier' : 'Voir les paramètres'}>
+                <span className="chev">{isOpen ? '▾' : '▸'}</span> {indicatorLabel(i)}
+                <span className="muted small"> · {tfSummary(i.tfs, p.timeframes)}{!here && ' (masqué ici)'}</span>
+              </button>
               <button title={i.visible ? 'Masquer' : 'Afficher'} onClick={() => upd(i.uid, { visible: !i.visible })}>{i.visible ? '👁' : '🚫'}</button>
               <button title="Supprimer" onClick={() => p.onIndicators(p.indicators.filter((x) => x.uid !== i.uid))}>🗑</button>
             </div>
+            {isOpen && (
+            <div className="tb-card">
+            <p className="muted small">{d.name} · {d.placement === 'overlay' ? 'sur le graphique' : 'panneau séparé'}</p>
             <div className="tb-params">
               {d.params.map((pr) => (
                 <label key={pr.key}>
@@ -149,6 +197,9 @@ function IndicatorsTab(p: Props) {
                 </label>
               ))}
             </div>
+            <TfPicker value={i.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(i.uid, { tfs: v ?? undefined })} />
+            </div>
+            )}
           </div>
         )
       })}
@@ -209,6 +260,7 @@ function ZonesCard(p: Props) {
 // =============================================================================== objets
 function ObjectsTab(p: Props) {
   const groups = [...new Set(OBJECT_TOOLS.map((t) => t.group))]
+  const [open, toggle] = useOpen()
   return (
     <>
       {groups.map((g) => (
@@ -237,16 +289,29 @@ function ObjectsTab(p: Props) {
       {p.drawings.map((d) => {
         const hidden = Boolean((d as { hidden?: boolean }).hidden)
         const isMeasure = MEASURE_KINDS.has(d.kind)
+        const tfs = drawingTfs(d)
+        const here = shownOnTf(tfs, p.tf)
+        const isOpen = open.has(d.id)
         return (
-          <div key={d.id}>
+          <div key={d.id} className={`tb-acc ${isOpen ? 'open' : ''} ${hidden || !here ? 'dim' : ''}`}>
             <div className="tb-item">
-              <button className="grow left" title="Sélectionner sur le graphique" onClick={() => p.chart.current?.selectDrawing(d.id)}>
-                {isMeasure ? 'Mesure de gain ($)' : kindLabel(d.kind)}
+              <button className="grow left" title={isOpen ? 'Replier' : 'Voir les paramètres'} onClick={() => toggle(d.id)}>
+                <span className="chev">{isOpen ? '▾' : '▸'}</span> {isMeasure ? 'Mesure de gain ($)' : kindLabel(d.kind)}
+                <span className="muted small"> · {tfSummary(tfs, p.timeframes)}{!here && ' (masqué ici)'}</span>
               </button>
               <button title={hidden ? 'Afficher' : 'Masquer'} onClick={() => p.chart.current?.setDrawingHidden(d.id, !hidden)}>{hidden ? '🚫' : '👁'}</button>
               <button title="Supprimer" onClick={() => p.chart.current?.removeDrawing(d.id)}>🗑</button>
             </div>
-            {isMeasure && <MeasureCard {...p} drawing={d} />}
+            {isOpen && (
+              <div className="tb-card">
+                <div className="tb-row">
+                  <button disabled={hidden || !here} title={hidden || !here ? 'Objet masqué sur cette unité de temps' : undefined}
+                          onClick={() => p.chart.current?.selectDrawing(d.id)}>Sélectionner sur le graphique</button>
+                </div>
+                <TfPicker value={tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => p.chart.current?.setDrawingTfs(d.id, v)} />
+                {isMeasure && <MeasureCard {...p} drawing={d} />}
+              </div>
+            )}
           </div>
         )
       })}

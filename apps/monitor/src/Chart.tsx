@@ -21,7 +21,8 @@ import { DrawingManager, buildNewDrawing, type Drawing, type DrawingKind } from 
 import {
   api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimOrder, type SimPosition, type Timeframe, type Trade, type TrendSeries,
 } from './api'
-import { indicatorDef, type IndicatorInstance } from './indicators'
+import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
+import { forTf, tvInterval, type WithTfs } from './drawingVis'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
 import { STRATEGIES } from './strategies'
@@ -32,6 +33,8 @@ export interface ChartHandle {
   setDrawingHidden: (id: string, hidden: boolean) => void
   selectDrawing: (id: string) => void
   freezeZone: (z: Zone) => void
+  /** UT (secondes) où l'objet est affiché ; null = toutes */
+  setDrawingTfs: (id: string, tfs: number[] | null) => void
 }
 
 export interface ActiveStrategy {
@@ -146,6 +149,13 @@ export default function Chart(p: Props) {
         removeDrawing: (id) => dm.remove(id),
         setDrawingHidden: (id, hidden) => dm.setHidden(id, hidden),
         selectDrawing: (id) => dm.select([id]),
+        setDrawingTfs: (id, tfs) => {
+          const d = dm.drawings().find((x) => x.id === id) as WithTfs | undefined
+          if (!d) return
+          const { tfs: _old, ...rest } = d
+          void _old
+          dm.update(forTf((tfs && tfs.length ? { ...rest, tfs } : rest) as WithTfs, view.current.tf))
+        },
         freezeZone: (z) => {
           const last = bars.current[bars.current.length - 1]?.time ?? z.last
           const nd = buildNewDrawing('rectangle', [{ time: t(z.first), price: z.high }, { time: t(last), price: z.low }])
@@ -259,7 +269,7 @@ export default function Chart(p: Props) {
     zonesPrim.current?.setZones([])
     series.current?.setData([])
     feed.current?.subscribe(p.symbol, p.tf)
-    drawings.current?.setInterval(p.tfLabel)
+    drawings.current?.setInterval(tvInterval(p.tf))
     let cancelled = false
 
     Promise.all([api.candles(p.symbol, p.tf), api.drawings(p.symbol)])
@@ -297,7 +307,7 @@ export default function Chart(p: Props) {
         v.importing = true
         try {
           dm.clear()
-          dm.importJSON(JSON.stringify(saved ?? []))
+          dm.importJSON(JSON.stringify(((saved ?? []) as WithTfs[]).map((d) => forTf(d, v.tf))))
           selectedIds.current = []
           syncMeasureLabels()                 // anciennes mesures : chiffres masqués au repos
         } finally {
@@ -474,7 +484,7 @@ export default function Chart(p: Props) {
     renderZones()
     const c = chart.current
     if (!c) return
-    const list = latest.current.indicators.filter((i) => i.visible && indicatorDef(i.id))
+    const list = latest.current.indicators.filter((i) => i.visible && indicatorDef(i.id) && shownOnTf(i.tfs, view.current.tf))
     const key = JSON.stringify(list.map((i) => [i.uid, i.id, i.params, i.colors]))
     const outs = list.map((i) => ({ i, def: indicatorDef(i.id)!, out: indicatorDef(i.id)!.compute(bars.current, i.params, i.colors) }))
     if (key !== indSeries.current.key) {

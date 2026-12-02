@@ -285,3 +285,16 @@ input.invalid { border-color: var(--down); }
 .tb-table tr.clickable:hover td { background: #2a2e3966; }
 .modal:has(.trades-modal) { width: min(960px, 96vw); }
 .trades-modal .stat-v { font-size: 15px; }
+/* listes repliables de la boîte à outils + choix des unités de temps */
+.tb-acc { border-radius: 6px; }
+.tb-acc.open { background: #1e222d66; }
+.tb-acc.dim .tb-item > button.grow { opacity: 0.55; }
+.tb-acc > .tb-card { margin: 2px 0 8px; }
+.tb-item .chev { display: inline-block; width: 12px; color: var(--muted); }
+.tf-picker { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.tf-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.tf-chips button { padding: 2px 8px; font-size: 12px; border: 1px solid var(--border); border-radius: 4px; opacity: 0.6; }
+.tf-chips button.on { opacity: 1; background: rgba(41, 98, 255, 0.25); border-color: #2962ff; }
+.tf-chips button.cur { font-weight: 700; }
+.tf-chips button.link { border: none; opacity: 1; color: #5b8def; background: none; }
+.tf-chips button.link:disabled { color: var(--muted); }
