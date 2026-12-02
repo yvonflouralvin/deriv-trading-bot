@@ -276,6 +276,14 @@ export const api = {
   simModify: (id: number, sl: number | null, tp: number | null) =>
     call<SimPosition>(`/sim/positions/${id}`, { method: 'PATCH', body: JSON.stringify({ sl, tp }) }),
   simClose: (id: number) => call<SimPosition>(`/sim/positions/${id}/close`, { method: 'POST' }),
+  simPlace: (b: { account_id: number; symbol: string; side: 'buy' | 'sell'; type: OrderType; price: number; volume: number;
+                  sl?: number | null; tp?: number | null; expires_minutes?: number | null }) =>
+    call<SimOrder>('/sim/pending', { method: 'POST', body: JSON.stringify(b) }),
+  simPending: (account_id: number, symbol?: string, all = false) =>
+    call<SimOrder[]>(`/sim/pending?account_id=${account_id}${symbol ? `&symbol=${encodeURIComponent(symbol)}` : ''}${all ? '&status=all' : ''}`),
+  simModifyPending: (id: number, price: number, sl: number | null, tp: number | null) =>
+    call<SimOrder>(`/sim/pending/${id}`, { method: 'PATCH', body: JSON.stringify({ price, sl, tp }) }),
+  simCancelPending: (id: number) => call<SimOrder>(`/sim/pending/${id}/cancel`, { method: 'POST' }),
   simPositions: (symbol: string, account_id?: number) =>
     call<SimPosition[]>(`/sim/positions?symbol=${encodeURIComponent(symbol)}${account_id ? `&account_id=${account_id}` : ''}`),
   health: () => call<{ ok: boolean; auth_required: boolean }>('/health'),
@@ -371,6 +379,27 @@ export interface SimAccount extends SimSettings {
   stats: { closed_trades: number; win_rate: number | null; realized_pnl: number; return_pct: number }
 }
 
+export type OrderType = 'limit' | 'stop'
+export interface SimOrder {
+  id: number
+  account_id: number
+  symbol: string
+  side: 'buy' | 'sell'
+  type: OrderType
+  label: string
+  price: number
+  volume: number
+  sl: number | null
+  tp: number | null
+  status: 'pending' | 'filling' | 'filled' | 'cancelled' | 'expired' | 'rejected'
+  created_at: number
+  expires_at: number | null
+  closed_at: number | null
+  fill_price: number | null
+  position_id: number | null
+  reason: string | null
+}
+
 export interface SimLedger { id: number; ts: number; kind: string; amount: number; balance: number; note: string | null; position_id: number | null }
 
 export type LiveMessage =
@@ -378,7 +407,7 @@ export type LiveMessage =
   | { type: 'candle'; symbol: string; tf: number; candle: Candle }
   | { type: 'trade'; symbol: string; trade: Trade }
   | { type: 'signal'; symbol: string; strategy_id: number; side: string; time: number; price: number; action: string }
-  | { type: 'sim'; event: 'open' | 'close' | 'modify'; symbol: string; account_id: number; position: SimPosition }
+  | { type: 'sim'; event: 'open' | 'close' | 'modify' | 'order'; symbol: string; account_id: number; position?: SimPosition; order?: SimOrder }
   | { type: 'subscribed' | 'pong' }
 
 /** WebSocket temps réel avec reconnexion automatique. */

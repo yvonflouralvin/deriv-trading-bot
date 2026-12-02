@@ -134,9 +134,11 @@ async def lifespan(_app: FastAPI):
             await con.execute("SELECT pg_advisory_unlock(424242)")
     sim = SimBook(pool, hub.broadcast_symbol)
     await sim.start()
+    expirer = asyncio.create_task(sim.expire_loop())
     await hub.start()
     log.info("API prête")
     yield
+    expirer.cancel()
     await hub.stop()
     await pool.close()
 
@@ -820,3 +822,58 @@ async def sim_positions_for_symbol(symbol: str, account_id: int | None = None, l
         rows = await con.fetch("""SELECT * FROM sim_positions WHERE symbol=$1 AND ($2::int IS NULL OR account_id=$2)
                                   ORDER BY id DESC LIMIT $3""", symbol, account_id, limit)
     return [_pos_json(r) for r in rows]
+
+
+
+class SimPendingIn(BaseModel):
+    account_id: int
+    symbol: str = Field(min_length=1, max_length=40)
+    side: Literal["buy", "sell"]
+    type: Literal["limit", "stop"]
+    price: float = Field(gt=0)
+    volume: float = Field(gt=0, le=1000)
+    sl: float | None = Field(None, gt=0)
+    tp: float | None = Field(None, gt=0)
+    expires_minutes: int | None = Field(None, ge=1, le=60 * 24 * 90)
+
+
+class SimPendingPatch(BaseModel):
+    price: float = Field(gt=0)
+    sl: float | None = Field(None, gt=0)
+    tp: float | None = Field(None, gt=0)
+
+
+@app.post("/api/sim/pending", dependencies=[Depends(auth)], status_code=201)
+async def sim_place(body: SimPendingIn):
+    try:
+        return await sim.place(body.account_id, body.symbol, body.side, body.type, body.price, body.volume,
+                               body.sl, body.tp, body.expires_minutes)
+    except ValueError as e:
+        _sim_err(e)
+
+
+@app.get("/api/sim/pending", dependencies=[Depends(auth)])
+async def sim_pending(account_id: int, symbol: str | None = None, status: str = "pending", limit: int = Query(200, ge=1, le=2000)):
+    """ordres différés d'un compte : status = pending (en attente) ou all (tous, y compris exécutés/annulés)"""
+    from sim import _order_json
+    async with pool.acquire() as con:
+        rows = await con.fetch("""SELECT * FROM sim_orders WHERE account_id=$1 AND ($2::text IS NULL OR symbol=$2)
+                                  AND ($3 = 'all' OR status = 'pending') ORDER BY id DESC LIMIT $4""",
+                               account_id, symbol, status, limit)
+    return [_order_json(r) for r in rows]
+
+
+@app.patch("/api/sim/pending/{oid}", dependencies=[Depends(auth)])
+async def sim_modify_pending(oid: int, body: SimPendingPatch):
+    try:
+        return await sim.modify_order(oid, body.price, body.sl, body.tp)
+    except ValueError as e:
+        _sim_err(e)
+
+
+@app.post("/api/sim/pending/{oid}/cancel", dependencies=[Depends(auth)])
+async def sim_cancel_pending(oid: int):
+    out = await sim.cancel_order(oid)
+    if out is None:
+        raise HTTPException(404, "Ordre introuvable ou déjà exécuté / annulé")
+    return out

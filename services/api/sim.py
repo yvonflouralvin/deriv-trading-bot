@@ -7,6 +7,14 @@ achat au prix + écart/2, vente au prix − écart/2. Le serveur surveille en co
   * stop-loss / take-profit touchés -> clôture au niveau ;
   * niveau de marge (fonds propres / marge utilisée) sous le seuil de liquidation -> clôture de toutes les positions.
 
+Ordres différés (sim_orders) : achat/vente LIMITE ou STOP à un prix donné, avec SL/TP et expiration facultatifs.
+Déclenchement sur le prix d'exécution (achat sur l'ask, vente sur le bid) :
+  achat limite : ask <= prix   (exécuté au meilleur des deux : min(ask, prix))
+  achat stop   : ask >= prix   (exécuté à l'ask : le glissement est réel)
+  vente limite : bid >= prix   (max(bid, prix))
+  vente stop   : bid <= prix   (au bid)
+À l'exécution, la marge est contrôlée : un ordre impossible à couvrir passe en « rejeté ».
+
 Tailles : forex = lots de 100 000 unités (métaux : 100 onces) ; autres actifs = 1 unité par lot.
 Résultats convertis en USD (devise de cotation -> USD avec la paire correspondante si disponible).
 Commissions :
@@ -25,6 +33,8 @@ import asyncpg
 
 log = logging.getLogger("sim")
 
+ORDER_TYPES = {("buy", "limit"): "achat limite", ("buy", "stop"): "achat stop",
+               ("sell", "limit"): "vente limite", ("sell", "stop"): "vente stop"}
 CLOSE_REASONS = {"manual": "clôture manuelle", "sl": "stop-loss", "tp": "take-profit",
                  "stopout": "liquidation (marge insuffisante)", "reset": "réinitialisation du compte"}
 
@@ -102,7 +112,8 @@ class SimBook:
 
     async def start(self):
         async with self.pool.acquire() as con:
-            self.watch = {r["symbol"] for r in await con.fetch("SELECT DISTINCT symbol FROM sim_positions WHERE status='open'")}
+            self.watch = {r["symbol"] for r in await con.fetch(
+                "SELECT symbol FROM sim_positions WHERE status='open' UNION SELECT symbol FROM sim_orders WHERE status='pending'")}
 
     # ---- calculs ----------------------------------------------------------- #
     async def _precision(self, con, sym):
@@ -151,7 +162,8 @@ class SimBook:
                           "realized_pnl": closed["pnl"], "return_pct": (acc["balance"] / acc["initial_balance"] - 1) * 100}}
 
     # ---- ordres ------------------------------------------------------------ #
-    async def open(self, account_id: int, symbol: str, side: str, volume: float, sl: float | None, tp: float | None) -> dict:
+    async def open(self, account_id: int, symbol: str, side: str, volume: float, sl: float | None, tp: float | None,
+                   fill_price: float | None = None, note: str | None = None) -> dict:
         async with self.lock, self.pool.acquire() as con, con.transaction():
             acc = await con.fetchrow("SELECT * FROM sim_accounts WHERE id=$1 FOR UPDATE", account_id)
             if not acc:
@@ -161,7 +173,7 @@ class SimBook:
                 raise ValueError(f"aucun prix connu pour {symbol} (actif non suivi par le collecteur ?)")
             prec = await self._precision(con, symbol)
             spread = acc["spread_pips"] * pip_size(symbol, prec)
-            price = mid + spread / 2 if side == "buy" else mid - spread / 2
+            price = fill_price if fill_price is not None else (mid + spread / 2 if side == "buy" else mid - spread / 2)
             if sl is not None and ((side == "buy" and sl >= price) or (side == "sell" and sl <= price)):
                 raise ValueError("stop-loss du mauvais côté du prix d'entrée")
             if tp is not None and ((side == "buy" and tp <= price) or (side == "sell" and tp >= price)):
@@ -182,7 +194,7 @@ class SimBook:
             bal = await con.fetchval("UPDATE sim_accounts SET balance = balance - $2 WHERE id=$1 RETURNING balance", account_id, commission)
             await con.execute("""INSERT INTO sim_ledger(account_id, kind, amount, balance, note, position_id)
                                  VALUES($1,'commission',$2,$3,$4,$5)""", account_id, -commission, bal,
-                              f"ouverture {side} {volume} lot {symbol}", pid)
+                              note or f"ouverture {side} {volume} lot {symbol}", pid)
             self.watch.add(symbol)
             row = await con.fetchrow("SELECT * FROM sim_positions WHERE id=$1", pid)
         self.notify({"type": "sim", "event": "open", "symbol": symbol, "account_id": account_id, "position": _pos_json(row)})
@@ -252,11 +264,124 @@ class SimBook:
         self.notify({"type": "sim", "event": "modify", "symbol": row["symbol"], "account_id": row["account_id"], "position": _pos_json(row)})
         return _pos_json(row)
 
+    # ---- ordres différés ------------------------------------------------------ #
+    async def _quotes(self, con, account_id: int, symbol: str):
+        acc = await con.fetchrow("SELECT * FROM sim_accounts WHERE id=$1", account_id)
+        if not acc:
+            raise ValueError("compte introuvable")
+        mid = await self.prices.get(symbol, con)
+        if mid is None:
+            raise ValueError(f"aucun prix connu pour {symbol} (actif non suivi par le collecteur ?)")
+        spread = acc["spread_pips"] * pip_size(symbol, await self._precision(con, symbol))
+        return acc, mid - spread / 2, mid + spread / 2
+
+    @staticmethod
+    def _check_levels(side: str, otype: str, price: float, bid: float, ask: float, sl, tp):
+        name = ORDER_TYPES[(side, otype)]
+        ref = ask if side == "buy" else bid
+        if otype == "limit" and ((side == "buy" and price >= ref) or (side == "sell" and price <= ref)):
+            raise ValueError(f"{name} : le prix doit être {'sous' if side == 'buy' else 'au-dessus de'} "
+                             f"{'l’ask' if side == 'buy' else 'le bid'} actuel ({ref:.5g}) — sinon utilisez un ordre au marché")
+        if otype == "stop" and ((side == "buy" and price <= ref) or (side == "sell" and price >= ref)):
+            raise ValueError(f"{name} : le prix doit être {'au-dessus de' if side == 'buy' else 'sous'} "
+                             f"{'l’ask' if side == 'buy' else 'le bid'} actuel ({ref:.5g})")
+        if sl is not None and ((side == "buy" and sl >= price) or (side == "sell" and sl <= price)):
+            raise ValueError("stop-loss du mauvais côté du prix de l'ordre")
+        if tp is not None and ((side == "buy" and tp <= price) or (side == "sell" and tp >= price)):
+            raise ValueError("take-profit du mauvais côté du prix de l'ordre")
+
+    async def place(self, account_id: int, symbol: str, side: str, otype: str, price: float, volume: float,
+                    sl: float | None, tp: float | None, expires_minutes: int | None) -> dict:
+        async with self.pool.acquire() as con:
+            acc, bid, ask = await self._quotes(con, account_id, symbol)
+            self._check_levels(side, otype, price, bid, ask, sl, tp)
+            row = await con.fetchrow("""
+                INSERT INTO sim_orders(account_id, symbol, side, type, price, volume, sl, tp, expires_at)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $9::int IS NULL THEN NULL ELSE now() + make_interval(mins => $9::int) END)
+                RETURNING *""", account_id, symbol, side, otype, price, volume, sl, tp, expires_minutes)
+        self.watch.add(symbol)
+        self.notify({"type": "sim", "event": "order", "symbol": symbol, "account_id": account_id, "order": _order_json(row)})
+        return _order_json(row)
+
+    async def modify_order(self, order_id: int, price: float, sl: float | None, tp: float | None) -> dict:
+        async with self.pool.acquire() as con:
+            o = await con.fetchrow("SELECT * FROM sim_orders WHERE id=$1 AND status='pending'", order_id)
+            if not o:
+                raise ValueError("ordre introuvable ou déjà exécuté / annulé")
+            _, bid, ask = await self._quotes(con, o["account_id"], o["symbol"])
+            self._check_levels(o["side"], o["type"], price, bid, ask, sl, tp)
+            row = await con.fetchrow("UPDATE sim_orders SET price=$2, sl=$3, tp=$4 WHERE id=$1 AND status='pending' RETURNING *",
+                                     order_id, price, sl, tp)
+        self.notify({"type": "sim", "event": "order", "symbol": row["symbol"], "account_id": row["account_id"], "order": _order_json(row)})
+        return _order_json(row)
+
+    async def cancel_order(self, order_id: int, status: str = "cancelled", reason: str = "annulé") -> dict | None:
+        async with self.pool.acquire() as con:
+            row = await con.fetchrow("""UPDATE sim_orders SET status=$2, closed_at=now(), reason=$3
+                                        WHERE id=$1 AND status='pending' RETURNING *""", order_id, status, reason)
+        if row:
+            self.notify({"type": "sim", "event": "order", "symbol": row["symbol"], "account_id": row["account_id"], "order": _order_json(row)})
+        return _order_json(row) if row else None
+
+    async def _trigger_orders(self, con, sym: str, mid: float):
+        orders = await con.fetch("""SELECT o.*, a.spread_pips FROM sim_orders o JOIN sim_accounts a ON a.id=o.account_id
+                                    WHERE o.symbol=$1 AND o.status='pending' ORDER BY o.id""", sym)
+        if not orders:
+            return
+        prec = await self._precision(con, sym)
+        for o in orders:
+            spread = o["spread_pips"] * pip_size(sym, prec)
+            bid, ask = mid - spread / 2, mid + spread / 2
+            side, t, px = o["side"], o["type"], o["price"]
+            fill = None
+            if side == "buy" and t == "limit" and ask <= px:
+                fill = min(ask, px)
+            elif side == "buy" and t == "stop" and ask >= px:
+                fill = ask
+            elif side == "sell" and t == "limit" and bid >= px:
+                fill = max(bid, px)
+            elif side == "sell" and t == "stop" and bid <= px:
+                fill = bid
+            if fill is None:
+                continue
+            # verrou : un seul déclenchement même si plusieurs ticks arrivent en même temps
+            claimed = await con.fetchval("UPDATE sim_orders SET status='filling' WHERE id=$1 AND status='pending' RETURNING id", o["id"])
+            if not claimed:
+                continue
+            name = ORDER_TYPES[(side, t)]
+            try:
+                pos = await self.open(o["account_id"], sym, side, o["volume"], o["sl"], o["tp"], fill_price=fill,
+                                      note=f"{name} n°{o['id']} exécuté : {side} {o['volume']} lot {sym}")
+                await con.execute("""UPDATE sim_orders SET status='filled', closed_at=now(), fill_price=$2, position_id=$3,
+                                     reason='exécuté' WHERE id=$1""", o["id"], fill, pos["id"])
+            except Exception as e:  # noqa: BLE001 — marge insuffisante ou erreur inattendue : l'ordre ne reste jamais bloqué
+                if not isinstance(e, ValueError):
+                    log.exception("Exécution de l'ordre différé %s", o["id"])
+                await con.execute("UPDATE sim_orders SET status='rejected', closed_at=now(), reason=$2 WHERE id=$1", o["id"], str(e)[:200])
+            row = await con.fetchrow("SELECT * FROM sim_orders WHERE id=$1", o["id"])
+            self.notify({"type": "sim", "event": "order", "symbol": sym, "account_id": o["account_id"], "order": _order_json(row)})
+
+    async def expire_loop(self):
+        while True:
+            try:
+                async with self.pool.acquire() as con:
+                    ids = [r["id"] for r in await con.fetch(
+                        "SELECT id FROM sim_orders WHERE status='pending' AND expires_at IS NOT NULL AND expires_at <= now()")]
+                for i in ids:
+                    await self.cancel_order(i, "expired", "expiré")
+            except Exception:  # noqa: BLE001
+                log.exception("Expiration des ordres différés")
+            await asyncio.sleep(20)
+
     async def reset(self, account_id: int, balance: float):
         async with self.pool.acquire() as con:
             ids = [r["id"] for r in await con.fetch("SELECT id FROM sim_positions WHERE account_id=$1 AND status='open'", account_id)]
         for pid in ids:
             await self.close(pid, "reset")
+        async with self.pool.acquire() as con:
+            oids = [r["id"] for r in await con.fetch("SELECT id FROM sim_orders WHERE account_id=$1 AND status='pending'", account_id)]
+        for oid in oids:
+            await self.cancel_order(oid, "cancelled", "réinitialisation du compte")
         async with self.pool.acquire() as con:
             await con.execute("UPDATE sim_accounts SET balance=$2, initial_balance=$2 WHERE id=$1", account_id, balance)
             await con.execute("INSERT INTO sim_ledger(account_id, kind, amount, balance, note) VALUES($1,'reset',$2,$2,'réinitialisation')",
@@ -271,8 +396,9 @@ class SimBook:
     async def _check(self, sym: str):
         try:
             async with self.pool.acquire() as con:
-                rows = await con.fetch("SELECT * FROM sim_positions WHERE symbol=$1 AND status='open'", sym)
                 mid = self.prices.last[sym][0]
+                await self._trigger_orders(con, sym, mid)
+                rows = await con.fetch("SELECT * FROM sim_positions WHERE symbol=$1 AND status='open'", sym)
                 for p in rows:
                     exit_px = mid - p["spread"] / 2 if p["side"] == "buy" else mid + p["spread"] / 2
                     if p["sl"] is not None and ((p["side"] == "buy" and exit_px <= p["sl"]) or (p["side"] == "sell" and exit_px >= p["sl"])):
@@ -297,6 +423,14 @@ def _ts(v):
 def _acc_json(a) -> dict:
     return {k: _ts(a[k]) for k in ("id", "name", "currency", "balance", "initial_balance", "leverage", "commission_mode",
                                     "commission_value", "spread_pips", "stop_out_level", "created_at")}
+
+
+def _order_json(o) -> dict:
+    keys = ("id", "account_id", "symbol", "side", "type", "price", "volume", "sl", "tp", "status", "created_at", "expires_at",
+            "closed_at", "fill_price", "position_id", "reason")
+    out = {k: _ts(o[k]) for k in keys}
+    out["label"] = ORDER_TYPES.get((o["side"], o["type"]))
+    return out
 
 
 def _pos_json(p) -> dict:
