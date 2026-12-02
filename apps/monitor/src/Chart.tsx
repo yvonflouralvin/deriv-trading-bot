@@ -25,7 +25,6 @@ import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
-import { STRATEGIES } from './strategies'
 
 /** commandes de la boîte à outils sur les objets dessinés */
 export interface ChartHandle {
@@ -37,18 +36,13 @@ export interface ChartHandle {
   setDrawingTfs: (id: string, tfs: number[] | null) => void
 }
 
-export interface ActiveStrategy {
-  id: string
-  params: Record<string, number>
-}
-
 interface Props {
   symbol: string
   tf: number
   tfLabel: string
   tool: DrawingKind | null
   magnet: boolean
-  strategies: ActiveStrategy[]
+  hiddenSignals: number[]           // stratégies du moteur dont les trades ne sont pas affichés
   clearToken: number
   overlay: { label: string; symbol: string; tf: number; trades: BacktestTrade[] } | null
   showTrades: boolean
@@ -79,10 +73,8 @@ export default function Chart(p: Props) {
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const markers = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
-  const lines = useRef<ISeriesApi<'Line'>[]>([])
   const indSeries = useRef<{ key: string; series: ISeriesApi<SeriesType>[] }>({ key: '', series: [] })
   const indFrame = useRef(0)
-  const lineOpts = useRef<string[]>([])            // options appliquées à chaque ligne de stratégie (éviter applyOptions inutiles)
   const priceDec = useRef(0)                      // précision appliquée à l'axe des prix
   const derivedTimer = useRef<number | undefined>(undefined)
   const derivedLast = useRef(0)
@@ -186,7 +178,7 @@ export default function Chart(p: Props) {
           if (!older.length) { v.exhausted = true; return }
           bars.current = [...older, ...bars.current]
           s.setData(bars.current.map((b) => ({ ...b, time: t(b.time) })))
-          redrawStrategies()
+          redrawMarkers()
           renderIndicators()
           setCount(bars.current.length)
           loadTrends(bars.current[0].time)
@@ -231,7 +223,7 @@ export default function Chart(p: Props) {
     }
     if (m.type === 'trade' && m.symbol === v.symbol) {
       trades.current.set(m.trade.id, m.trade)
-      redrawStrategies()
+      redrawMarkers()
       return
     }
     // pendant le chargement initial, ignorer les bougies en direct : les bougies chargées les contiennent déjà
@@ -263,7 +255,6 @@ export default function Chart(p: Props) {
     // tout vider ensemble : des lignes (stratégies, indicateurs) gardant les dates de l'ancienne unité de temps pendant
     // le chargement faisaient planter lightweight-charts au survol de la souris (« Value is null »)
     window.clearTimeout(derivedTimer.current); derivedTimer.current = undefined
-    lines.current.forEach((l) => l.setData([]))
     indSeries.current.series.forEach((x) => x.setData([]))
     markers.current?.setMarkers([])
     zonesPrim.current?.setZones([])
@@ -292,7 +283,7 @@ export default function Chart(p: Props) {
         requestAnimationFrame(() => { if (gen === v.gen) v.ready = true })
         setLegend(candles[candles.length - 1] ?? null)
         setCount(candles.length)
-        redrawStrategies()
+        redrawMarkers()
         renderIndicators()
         if (candles.length) latest.current.onPrice?.(candles[candles.length - 1].close)
         if (candles.length) loadTrends(candles[0].time)
@@ -300,7 +291,7 @@ export default function Chart(p: Props) {
           api.trades({ symbol: p.symbol, since: candles[0].time, limit: 2000 }).then((ts) => {
             if (cancelled) return
             trades.current = new Map(ts.map((t) => [t.id, t]))
-            redrawStrategies()
+            redrawMarkers()
           }).catch(p.onError)
         }
         const dm = drawings.current!
@@ -466,7 +457,7 @@ export default function Chart(p: Props) {
       derivedTimer.current = undefined
       derivedLast.current = performance.now()
       cancelAnimationFrame(indFrame.current)
-      indFrame.current = requestAnimationFrame(() => { redrawStrategies(); renderIndicators() })
+      indFrame.current = requestAnimationFrame(() => { redrawMarkers(); renderIndicators() })
     }, wait)
   }
   useEffect(() => () => window.clearTimeout(derivedTimer.current), [])
@@ -538,7 +529,7 @@ export default function Chart(p: Props) {
       if (pos.sl != null) posLines.current.push(s.createPriceLine({ price: pos.sl, color: '#ef5350', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'SL' }))
       if (pos.tp != null) posLines.current.push(s.createPriceLine({ price: pos.tp, color: '#26a69a', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'TP' }))
     }
-    redrawStrategies()
+    redrawMarkers()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.simPositions, p.simOrders])
 
@@ -548,47 +539,21 @@ export default function Chart(p: Props) {
   useEffect(() => { if (p.clearToken) drawings.current?.clear() }, [p.clearToken])
 
   // ---- stratégies --------------------------------------------------------------
-  useEffect(() => { redrawStrategies() }, [p.strategies, p.overlay, p.showTrades]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { redrawMarkers() }, [p.hiddenSignals, p.overlay, p.showTrades]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  function redrawStrategies() {
-    const c = chart.current
-    if (!c || !markers.current) return
-    const out = latest.current.strategies.flatMap((a) => {
-      const s = STRATEGIES.find((x) => x.id === a.id)
-      return s ? [s.compute(bars.current, a.params)] : []
-    })
-    const wanted = out.flatMap((o) => o.lines)
-    while (lines.current.length > wanted.length) { c.removeSeries(lines.current.pop()!); lineOpts.current.pop() }
-    while (lines.current.length < wanted.length) {
-      lines.current.push(c.addSeries(LineSeries, {
-        lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
-      }))
-      lineOpts.current.push('')
-    }
-    wanted.forEach((l, i) => {
-      lines.current[i].setData(l.data.map((d) => ({ time: t(d.time), value: d.value })))
-      // applyOptions seulement si la couleur ou le nom change : l'appeler à chaque tick sur une ligne qui ne couvre pas
-      // la bougie survolée par la souris faisait planter lightweight-charts (« Value is null »)
-      const key = `${l.color}|${l.name}`
-      if (lineOpts.current[i] !== key) {
-        lineOpts.current[i] = key
-        lines.current[i].applyOptions({ color: l.color, title: l.name })
-      }
-    })
+  /** Marqueurs : trades du moteur (sauf stratégies masquées), historique affiché à la demande, trades simulés. */
+  function redrawMarkers() {
+    if (!chart.current || !markers.current) return
     const tf = view.current.tf
     const first = bars.current[0]?.time ?? 0
     const snap = (x: number) => x - (x % tf)      // un marqueur doit tomber sur une bougie
-    const m: SeriesMarker<Time>[] = out
-      .flatMap((o) => o.signals)
-      .map((s) => s.side === 'CALL'
-        ? { time: t(s.time), position: 'belowBar' as const, color: '#26a69a88', shape: 'arrowUp' as const, text: '' }
-        : { time: t(s.time), position: 'aboveBar' as const, color: '#ef535088', shape: 'arrowDown' as const, text: '' })
+    const m: SeriesMarker<Time>[] = []
 
     const L = latest.current
     if (L.showTrades) {
       const colors = { open: '#2962ff', won: '#26a69a', lost: '#ef5350', error: '#787b86' }
       for (const tr of trades.current.values()) {
-        if (tr.entry_time < first) continue
+        if (tr.entry_time < first || (tr.strategy_id != null && L.hiddenSignals.includes(tr.strategy_id))) continue
         const label = `${tr.mode === 'demo' ? 'D' : 'P'}${tr.profit != null ? ` ${tr.profit > 0 ? '+' : ''}${tr.profit.toFixed(2)}` : tr.status === 'error' ? ' ⚠' : ''}`
         m.push({
           time: t(snap(tr.entry_time)),

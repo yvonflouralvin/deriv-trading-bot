@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimOrder, type SimPosition, type Timeframe } from './api'
-import Chart, { type ActiveStrategy, type ChartHandle } from './Chart'
+import Chart, { type ChartHandle } from './Chart'
 import type { IndicatorInstance } from './indicators'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { DEFAULT_ZONES, type Zone, type ZoneSettings } from './zones'
@@ -16,7 +16,7 @@ const PREFS = 'monitor.prefs'
 interface Prefs {
   symbol: string
   tf: number
-  strategies: ActiveStrategy[]
+  hiddenSignals: number[]   // stratégies du moteur dont les signaux (trades) sont masqués sur le graphique
   magnet: boolean
   tab: 'watchlist' | 'trends' | 'strategies'
   showTrades: boolean
@@ -32,7 +32,7 @@ interface Prefs {
 type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrade[] }
 
 function loadPrefs(): Prefs {
-  const def: Prefs = { symbol: 'R_100', tf: 60, strategies: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
+  const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
     indicators: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
     measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES }
   try {
@@ -140,7 +140,6 @@ export default function App() {
     onClearDrawings: () => {
       if (window.confirm(`Effacer tous les dessins de ${prefs.symbol} ?`)) setClearToken(Date.now())
     },
-    strategies: prefs.strategies, onStrategies: (strategies: ActiveStrategy[]) => update({ strategies }),
     live,
   }
 
@@ -170,7 +169,7 @@ export default function App() {
           tfLabel={tfLabel}
           tool={tool}
           magnet={prefs.magnet}
-          strategies={prefs.strategies}
+          hiddenSignals={prefs.hiddenSignals}
           clearToken={clearToken}
           overlay={overlay}
           showTrades={prefs.showTrades}
@@ -245,6 +244,8 @@ export default function App() {
             symbol={prefs.symbol}
             tf={prefs.tf}
             timeframes={timeframes}
+            hiddenSignals={prefs.hiddenSignals} onHiddenSignals={(hiddenSignals) => update({ hiddenSignals })}
+            showTrades={prefs.showTrades}
             engineAlive={status.engine ? Boolean(status.engine.alive) : null}
             onFocus={(symbol, tf) => update({ symbol, tf })}
             onOverlay={setOverlay}
