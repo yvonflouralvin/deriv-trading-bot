@@ -112,6 +112,24 @@ function trueRange(b: Candle[]): number[] {
     : Math.max(x.high - x.low, Math.abs(x.high - b[i - 1].close), Math.abs(x.low - b[i - 1].close))))
 }
 
+/** RSI de Wilder sur les clôtures (même calcul que l'indicateur RSI affiché). */
+export function rsiSeries(cl: number[], n: number): Num[] {
+  const up = cl.map((x, i) => (i === 0 ? 0 : Math.max(x - cl[i - 1], 0)))
+  const dn = cl.map((x, i) => (i === 0 ? 0 : Math.max(cl[i - 1] - x, 0)))
+  const g = wilder(up, n), l = wilder(dn, n)
+  return g.map((v, i) => (v == null || l[i] == null ? null : l[i] === 0 ? 100 : 100 - 100 / (1 + v / l[i]!)))
+}
+
+/** Bandes de Bollinger : moyenne ± k écarts-types (même calcul que l'indicateur affiché). */
+export function bollingerSeries(cl: number[], n: number, k: number): { up: Num[]; mid: Num[]; low: Num[] } {
+  const m = sma(cl, n), s = stdev(cl, n)
+  return {
+    up: m.map((v, i) => (v == null || s[i] == null ? null : v + k * s[i]!)),
+    mid: m,
+    low: m.map((v, i) => (v == null || s[i] == null ? null : v - k * s[i]!)),
+  }
+}
+
 function line(name: string, color: string, bars: Candle[], vals: Num[]): IndicatorLine {
   return { name, color, kind: 'line', data: vals.flatMap((v, i) => (v == null || !Number.isFinite(v) ? [] : [{ time: bars[i].time, value: v }])) }
 }
@@ -138,14 +156,8 @@ export const INDICATORS: IndicatorDef[] = [
     params: [{ key: 'n', label: 'Période', default: 20, min: 2, max: 500 }, { key: 'k', label: 'Écarts-types', default: 2, min: 0.5, max: 5, step: 0.1 }],
     colors: ['#b39ddb', '#7e57c2', '#b39ddb'],
     compute: (b, p, c) => {
-      const cl = b.map((x) => x.close), m = sma(cl, p.n), s = stdev(cl, p.n)
-      return {
-        lines: [
-          line('BB haute', c[0], b, m.map((v, i) => (v == null || s[i] == null ? null : v + p.k * s[i]!))),
-          line(`BB ${p.n}`, c[1], b, m),
-          line('BB basse', c[2], b, m.map((v, i) => (v == null || s[i] == null ? null : v - p.k * s[i]!))),
-        ],
-      }
+      const bb = bollingerSeries(b.map((x) => x.close), p.n, p.k)
+      return { lines: [line('BB haute', c[0], b, bb.up), line(`BB ${p.n}`, c[1], b, bb.mid), line('BB basse', c[2], b, bb.low)] }
     },
   },
   {
@@ -164,11 +176,7 @@ export const INDICATORS: IndicatorDef[] = [
     params: [{ key: 'n', label: 'Période', default: 14, min: 2, max: 200 }, { key: 'hi', label: 'Seuil haut', default: 70, min: 50, max: 100 }, { key: 'lo', label: 'Seuil bas', default: 30, min: 0, max: 50 }],
     colors: ['#ab47bc'],
     compute: (b, p, c) => {
-      const cl = b.map((x) => x.close)
-      const up = cl.map((x, i) => (i === 0 ? 0 : Math.max(x - cl[i - 1], 0)))
-      const dn = cl.map((x, i) => (i === 0 ? 0 : Math.max(cl[i - 1] - x, 0)))
-      const g = wilder(up, p.n), l = wilder(dn, p.n)
-      return { lines: [line(`RSI ${p.n}`, c[0], b, g.map((v, i) => (v == null || l[i] == null ? null : l[i] === 0 ? 100 : 100 - 100 / (1 + v / l[i]!))))], levels: [p.lo, p.hi] }
+      return { lines: [line(`RSI ${p.n}`, c[0], b, rsiSeries(b.map((x) => x.close), p.n))], levels: [p.lo, p.hi] }
     },
   },
   {

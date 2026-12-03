@@ -10,9 +10,9 @@ import { drawingTfs } from './drawingVis'
 import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
 import type { Zone, ZoneSettings } from './zones'
-import { D1, H1, H4, M15, SETTINGS, H1_TEXT, type MethodEvent, type MethodResult, type Side } from './method'
+import { SIGNAL_TOOLS, newSignalTool, signalToolDef, signalToolLabel, type SignalInstance, type SignalResult } from './signals'
 
-export type ToolboxTab = 'indicators' | 'objects' | 'trading' | 'method'
+export type ToolboxTab = 'indicators' | 'signals' | 'objects' | 'trading'
 
 // ---- outils de dessin proposés --------------------------------------------------
 const OBJECT_TOOLS: { kind: DrawingKind; icon: string; label: string; group: string }[] = [
@@ -84,10 +84,9 @@ interface Props {
   zoneSettings: ZoneSettings
   onZoneSettings: (z: ZoneSettings) => void
   zones: Zone[]
-  method: MethodResult | null
-  methodShown: boolean
-  onMethodShown: (on: boolean) => void
-  onAddIndicators: (l: IndicatorInstance[]) => void
+  signalTools: SignalInstance[]
+  onSignalTools: (l: SignalInstance[]) => void
+  toolSignals: SignalResult[]
   onClose: () => void
 }
 
@@ -97,17 +96,17 @@ export default function Toolbox(p: Props) {
       <div className="tb-head">
         <div className="tabs">
           <button className={p.tab === 'indicators' ? 'on' : ''} onClick={() => p.onTab('indicators')}>Indicateurs</button>
+          <button className={p.tab === 'signals' ? 'on' : ''} onClick={() => p.onTab('signals')}>Signaux</button>
           <button className={p.tab === 'objects' ? 'on' : ''} onClick={() => p.onTab('objects')}>Objets</button>
           <button className={p.tab === 'trading' ? 'on' : ''} onClick={() => p.onTab('trading')}>Trading</button>
-          <button className={p.tab === 'method' ? 'on' : ''} onClick={() => p.onTab('method')}>Méthode</button>
         </div>
         <button title="Fermer la boîte à outils" onClick={p.onClose}>✕</button>
       </div>
       <div className="tb-body">
         {p.tab === 'indicators' && <IndicatorsTab {...p} />}
+        {p.tab === 'signals' && <SignalsTab {...p} />}
         {p.tab === 'objects' && <ObjectsTab {...p} />}
         {p.tab === 'trading' && <TradingTab {...p} />}
-        {p.tab === 'method' && <MethodTab {...p} />}
       </div>
     </aside>
   )
@@ -207,6 +206,100 @@ function IndicatorsTab(p: Props) {
             </div>
             <TfPicker value={i.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(i.uid, { tfs: v ?? undefined })} />
             </div>
+            )}
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+// =============================================================================== signaux
+const fmtDate = (s: number) => new Date(s * 1000).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+const sgn = (v: number, d = 1) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d })}`
+
+function SignalsTab(p: Props) {
+  const [pick, setPick] = useState(SIGNAL_TOOLS[0].id)
+  const [open, toggle] = useOpen()
+  const upd = (uid: string, patch: Partial<SignalInstance>) => p.onSignalTools(p.signalTools.map((s) => (s.uid === uid ? { ...s, ...patch } : s)))
+  const tfLabel = p.timeframes.find((t) => t.tf === p.tf)?.label ?? `${p.tf}s`
+  return (
+    <>
+      <div className="tb-row">
+        <select value={pick} onChange={(e) => setPick(e.target.value)}>
+          {SIGNAL_TOOLS.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+        <button className="primary" onClick={() => { const n = newSignalTool(pick); p.onSignalTools([...p.signalTools, n]); toggle(n.uid) }}>+ Ajouter</button>
+      </div>
+      <p className="muted small">{signalToolDef(pick)?.description}</p>
+      <div className="tb-title">Outils de signaux ({p.signalTools.length})</div>
+      {p.signalTools.length === 0 && <p className="muted">Aucun outil. Ajoutez-en un pour afficher ses signaux sur le graphique.</p>}
+      {p.signalTools.map((s) => {
+        const d = signalToolDef(s.id)
+        if (!d) return null
+        const isOpen = open.has(s.uid)
+        const here = shownOnTf(s.tfs, p.tf)
+        const r = p.toolSignals.find((x) => x.uid === s.uid && x.tf === p.tf)
+        const q = { ...Object.fromEntries(d.params.map((x) => [x.key, x.default])), ...s.params }
+        const exits = q.tp > 0 || q.sl > 0
+        return (
+          <div key={s.uid} className={`tb-acc ${isOpen ? 'open' : ''} ${s.visible && here ? '' : 'dim'}`}>
+            <div className="tb-item">
+              <button className="grow left" onClick={() => toggle(s.uid)} title={isOpen ? 'Replier' : 'Voir les réglages et les signaux'}>
+                <span className="chev">{isOpen ? '▾' : '▸'}</span> {signalToolLabel(s)}
+                <span className="muted small"> · {tfSummary(s.tfs, p.timeframes)}{!here && ' (masqué ici)'}{r && s.visible && here ? ` · ${r.stats.signals} signaux` : ''}</span>
+              </button>
+              <button title={s.visible ? 'Masquer les signaux' : 'Afficher les signaux'} onClick={() => upd(s.uid, { visible: !s.visible })}>{s.visible ? '👁' : '🚫'}</button>
+              <button title="Supprimer" onClick={() => p.onSignalTools(p.signalTools.filter((x) => x.uid !== s.uid))}>🗑</button>
+            </div>
+            {isOpen && (
+              <div className="tb-card">
+                <p className="muted small">{d.description}</p>
+                <div className="tb-params">
+                  {d.params.map((pr) => (
+                    <label key={pr.key}>
+                      <span>{pr.label}</span>
+                      <NumberField min={pr.min} max={pr.max} step={pr.step ?? 1} value={q[pr.key]}
+                                   onChange={(v) => { if (v != null) upd(s.uid, { params: { ...s.params, [pr.key]: v } }) }} />
+                    </label>
+                  ))}
+                </div>
+                <TfPicker value={s.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(s.uid, { tfs: v ?? undefined })} />
+                {!s.visible || !here ? <p className="muted small">Outil masqué sur cette unité de temps : pas de signaux calculés.</p> : !r ? <p className="muted small">Calcul…</p> : (
+                  <>
+                    <div className="tb-title">Bilan sur l'historique affiché ({p.symbol} · {tfLabel} · {r.bars} bougies)</div>
+                    {exits ? (
+                      <table className="tb-table">
+                        <tbody>
+                          <tr><td>Signaux pris</td><td>{r.stats.signals}{q.one >= 1 ? ' (un trade à la fois)' : ''}</td></tr>
+                          <tr><td>Trades clôturés</td><td>{r.stats.trades} · {r.stats.trades ? Math.round((100 * r.stats.wins) / r.stats.trades) : 0} % gagnants{r.stats.open ? ` · ${r.stats.open} en cours` : ''}</td></tr>
+                          <tr><td>Résultat brut</td><td className={r.stats.grossPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.grossPips)} pips</td></tr>
+                          <tr><td>Résultat net (frais {q.cost} pips/trade)</td><td className={r.stats.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.netPips)} pips</td></tr>
+                          {r.stats.trades > 0 && <tr><td>Net par trade</td><td className={r.stats.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.netPips / r.stats.trades, 2)} pips</td></tr>}
+                        </tbody>
+                      </table>
+                    ) : <p className="muted small">{r.stats.signals} signaux. Pas d'objectif ni de stop : aucune sortie simulée.</p>}
+                    <p className="muted small">Indicatif : quelques centaines de bougies ne suffisent pas à juger une règle. Sur un an (3 paires forex),
+                      cette règle n'a pas fait mieux que des entrées au hasard.</p>
+                    {r.list.length > 0 && (
+                      <table className="tb-table">
+                        <thead><tr><th>Bougie</th><th>Sens</th><th>Entrée</th><th>Sortie</th></tr></thead>
+                        <tbody>
+                          {r.list.slice(-12).reverse().map((x) => (
+                            <tr key={x.time} title={x.detail}>
+                              <td>{fmtDate(x.time)}</td>
+                              <td className={x.side === 'up' ? 'up' : 'down'}>{x.side === 'up' ? '▲ achat' : '▼ vente'}</td>
+                              <td>{fmtPx(x.price)}</td>
+                              <td className={x.exit ? (x.exit.pips > 0 ? 'up' : 'down') : 'muted'}>
+                                {x.exit ? `${x.exit.kind === 'tp' ? 'objectif' : 'stop'} ${sgn(x.exit.pips, 0)} pips` : x.open ? 'en cours' : '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </>
+                )}
+              </div>
             )}
           </div>
         )
@@ -355,83 +448,6 @@ function MeasureCard(p: Props & { drawing: Drawing }) {
       </table>
       <p className="muted small">Frais : {p.fees ? 'réglages du compte simulé sélectionné' : 'modèle Deriv (0,024 % du nominal), aucun compte sélectionné'}.</p>
     </div>
-  )
-}
-
-// =============================================================================== méthode 4 UT
-const sideTxt = (s: Side | null) => (s === 'up' ? '▲ haussier' : s === 'down' ? '▼ baissier' : '— neutre')
-const sideCls = (s: Side | null) => (s === 'up' ? 'up' : s === 'down' ? 'down' : 'muted')
-const when = (t: number) => new Date(t * 1000).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
-
-function MethodTab(p: Props) {
-  const m = p.method
-  const hasMethodInd = p.indicators.some((i) => i.uid.startsWith('methode-'))
-  const addIndicators = () => {
-    const mk = (id: string, uid: string, params: Record<string, number>, tfs: number[]) => ({ ...newIndicator(id), uid: `methode-${uid}`, params, tfs })
-    p.onAddIndicators([
-      mk('bb', 'bb', { n: SETTINGS.ma, k: SETTINGS.bbK }, [H1]),
-      mk('sma', 'sma50', { n: SETTINGS.maSlow }, [H1]),
-      mk('rsi', 'rsi', { n: SETTINGS.rsi, hi: SETTINGS.rsiHi, lo: SETTINGS.rsiLo }, [M15]),
-    ])
-  }
-  const layer = (tf: number, title: string, question: string, side: Side | null, text: string, ev: MethodEvent | null, extra?: string) => (
-    <div key={tf} className={`layer ${p.tf === tf ? 'cur' : ''}`}>
-      <div className="layer-head">
-        <button className="link" title="Afficher cette unité de temps" onClick={() => p.onTf(tf)}>{title}</button>
-        <span className="muted small">{question}</span>
-        <span className="grow" />
-        <b className={sideCls(side)}>{sideTxt(side)}</b>
-      </div>
-      <div className="small">{text}</div>
-      {ev && <div className="muted small">{ev.name} · {when(ev.time)}{ev.detail ? ` · ${ev.detail}` : ''}</div>}
-      {extra && <div className="muted small">{extra}</div>}
-    </div>
-  )
-  return (
-    <>
-      <p className="muted small">
-        Lecture descendante, une question par unité de temps, réglages classiques. Signaux calculés sur les bougies
-        <b> clôturées</b> uniquement. C'est un outil d'<b>observation</b> : rien n'est tradé et rien n'est encore validé statistiquement.
-      </p>
-      <div className="tb-row">
-        <label className="check"><input type="checkbox" checked={p.methodShown} onChange={(e) => p.onMethodShown(e.target.checked)} />
-          Afficher les signaux sur le graphique</label>
-        <span className="grow" />
-        <button disabled={hasMethodInd} title={hasMethodInd ? 'Déjà ajoutés' : undefined} onClick={addIndicators}>+ Indicateurs de la méthode</button>
-      </div>
-      {!m ? <p className="muted">Chargement des bougies Daily, H4, H1 et 15m…</p> : (
-        <>
-          <div className={`verdict ${sideCls(m.verdict.side)} ${m.verdict.score === 4 ? 'strong' : ''}`}>
-            <strong>{m.verdict.score > 0 ? `${m.verdict.score}/4` : '0/4'}</strong> {m.verdict.text}
-          </div>
-          <div className="layers">
-              {layer(D1, 'Daily — biais', 'Dans quel sens ? (bougies)', m.bias.side, m.bias.text, m.bias.event)}
-              {layer(H4, 'H4 — lieu', 'Où attendre le prix ? (figures, zones)', m.location.side, m.location.text, m.location.figure,
-                     m.location.zone ? `zone ${m.location.zone.low.toFixed(5)} – ${m.location.zone.high.toFixed(5)}` : undefined)}
-              {layer(H1, 'H1 — état', 'Repli ou compression ? (MM 20/50, Bollinger)',
-                     m.h1 === 'repli-haussier' ? 'up' : m.h1 === 'repli-baissier' ? 'down' : null, H1_TEXT[m.h1], null)}
-              {layer(M15, '15m — déclencheur', 'Est-ce le moment ? (RSI 14 : 30 / 70)', m.trigger.side, m.trigger.text, m.trigger.event)}
-          </div>
-          <div className="tb-title">Derniers déclencheurs 15m ({m.signals.length})</div>
-          <p className="muted small">Score = étages alignés dans le sens du signal à son heure (Daily · H4 · H1 · 15m). ★ = 4/4.</p>
-          <table className="tb-table">
-            <tbody>
-              {m.signals.slice(-12).reverse().map((s) => (
-                <tr key={s.time}>
-                  <td>{when(s.time)}</td>
-                  <td className={sideCls(s.side)}>{s.side === 'up' ? '▲ achat' : '▼ vente'}</td>
-                  <td className={s.strong ? 'up' : ''}>{s.strong ? '★ ' : ''}{s.score}/4</td>
-                  <td className="muted small">{s.detail}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <p className="muted small">
-            Sur le graphique : bougies en 1D, figures en 4h, replis et compressions en 1h, déclencheurs avec leur score en 15m.
-          </p>
-        </>
-      )}
-    </>
   )
 }
 
