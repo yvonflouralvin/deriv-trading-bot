@@ -173,10 +173,11 @@ export const INDICATORS: IndicatorDef[] = [
   {
     id: 'rsi', name: 'RSI', short: 'RSI', placement: 'pane',
     description: 'Force relative (0–100) : au-dessus de 70 = suracheté, sous 30 = survendu.',
-    params: [{ key: 'n', label: 'Période', default: 14, min: 2, max: 200 }, { key: 'hi', label: 'Seuil haut', default: 70, min: 50, max: 100 }, { key: 'lo', label: 'Seuil bas', default: 30, min: 0, max: 50 }],
+    params: [{ key: 'n', label: 'Période', default: 14, min: 2, max: 200 }, { key: 'hi', label: 'Niveau haut', default: 70, min: 0, max: 100 }, { key: 'lo', label: 'Niveau bas', default: 30, min: 0, max: 100 },
+             { key: 'mid', label: 'Niveau milieu (0 = aucun)', default: 50, min: 0, max: 100 }],
     colors: ['#ab47bc'],
     compute: (b, p, c) => {
-      return { lines: [line(`RSI ${p.n}`, c[0], b, rsiSeries(b.map((x) => x.close), p.n))], levels: [p.lo, p.hi] }
+      return { lines: [line(`RSI ${p.n}`, c[0], b, rsiSeries(b.map((x) => x.close), p.n))], levels: [p.lo, ...(p.mid > 0 ? [p.mid] : []), p.hi] }
     },
   },
   {
