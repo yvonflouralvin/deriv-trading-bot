@@ -38,9 +38,9 @@ input:focus { outline: none; border-color: var(--accent); }
 
 .layout {
   display: grid; height: 100%;
-  grid-template-columns: 44px 1fr 300px;
+  grid-template-columns: 44px 1fr;
   grid-template-rows: 40px 1fr;
-  grid-template-areas: 'top top side' 'draw main side';
+  grid-template-areas: 'top top' 'draw main';
 }
 .topbar {
   grid-area: top; display: flex; align-items: center; gap: 12px; padding: 0 8px;
@@ -104,9 +104,8 @@ input:focus { outline: none; border-color: var(--accent); }
 }
 
 @media (max-width: 800px) {
-  .layout { grid-template-columns: 40px 1fr; grid-template-rows: 40px 1fr 220px;
-            grid-template-areas: 'top top' 'draw main' 'side side'; }
-  .sidebar { border-left: 0; border-top: 1px solid var(--border); }
+  .layout { grid-template-columns: 40px 1fr; }
+  .chart-area .toolbox { width: 280px; }
 }
 
 /* ---- onglets + stratégies ---------------------------------------------- */
@@ -303,3 +302,13 @@ input.invalid { border-color: var(--down); }
 .card-top .icon { background: none; border: none; padding: 0 4px; }
 .card label.check { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--text); }
 .tb-table button.link { background: none; border: none; padding: 0; color: #5b8def; font-weight: 600; text-align: left; }
+
+/* boîte à outils : 7 onglets sur deux lignes ; panneaux watchlist / tendances / stratégies */
+.tb-tabs { flex-wrap: wrap; }
+.tb-head .tabs.tb-tabs button { flex: 1 0 25%; }
+.tb-body.panel { padding: 0; display: flex; flex-direction: column; }
+/* fenêtres séparées : onglet « outils » seul */
+.layout.v-outils { grid-template-columns: 1fr; grid-template-areas: 'top' 'main'; }
+.v-outils .main { display: flex; flex-direction: column; }
+.v-outils .toolbox { flex: 1; width: 100%; max-width: 760px; margin: 0 auto; border-right: 1px solid var(--border); min-height: 0; }
+.detached-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel); }

@@ -498,7 +498,13 @@ export default function Chart(p: Props) {
           const sr = l.kind === 'histogram'
             ? c.addSeries(HistogramSeries, opts, idx)
             : c.addSeries(LineSeries, { ...opts, lineWidth: 1, crosshairMarkerVisible: false }, idx)
-          if (k === 0) (out.levels ?? []).forEach((lv) => sr.createPriceLine({ price: lv, color: '#787b86', lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true, title: '' }))
+          if (k === 0) {
+            const lv = [...(out.levels ?? [])].sort((a, b) => a - b)
+            lv.forEach((v, j) => sr.createPriceLine({
+              price: v, lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true, title: '',
+              color: lv.length < 2 || (j > 0 && j < lv.length - 1) ? '#9598a1' : j === 0 ? '#26a69acc' : '#ef5350cc',
+            }))
+          }
           created.push(sr)
         })
       }

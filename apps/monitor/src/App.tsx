@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimOrder, type SimPosition, type Timeframe } from './api'
 import Chart, { type ChartHandle } from './Chart'
@@ -12,6 +12,7 @@ import Sidebar from './Sidebar'
 import StrategiesPanel from './Strategies'
 import TrendsPanel from './Trends'
 import { DrawBar, TopBar } from './Toolbar'
+import { currentView, listen, plain, post, viewUrl, type ChartCmd } from './sync'
 
 const PREFS = 'monitor.prefs'
 interface Prefs {
@@ -19,7 +20,6 @@ interface Prefs {
   tf: number
   hiddenSignals: number[]   // stratégies du moteur dont les signaux (trades) sont masqués sur le graphique
   magnet: boolean
-  tab: 'watchlist' | 'trends' | 'strategies'
   showTrades: boolean
   trendBand: boolean
   indicators: IndicatorInstance[]
@@ -34,13 +34,14 @@ interface Prefs {
 type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrade[] }
 
 function loadPrefs(): Prefs {
-  const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
+  const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], magnet: true, showTrades: true, trendBand: true,
     indicators: [], signalTools: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
     measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES }
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS) ?? '{}')
     if (saved.toolboxTab === 'method') saved.toolboxTab = 'indicators'      // onglet Méthode retiré
     delete saved.method
+    delete saved.tab                                                          // ancien panneau de droite
     return { ...def, ...saved, zones: { ...DEFAULT_ZONES, ...(saved.zones ?? {}) } }
   } catch {
     return def
@@ -73,15 +74,17 @@ function Login({ onDone }: { onDone: () => void }) {
 }
 
 export default function App() {
+  const [view] = useState(currentView)            // « tout », « graphique » (onglet du graphique seul) ou « outils »
+  const hasChart = view !== 'outils'
   const [ready, setReady] = useState<'loading' | 'login' | 'ok'>('loading')
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs)
   const [timeframes, setTimeframes] = useState<Timeframe[]>([])
-  const [tool, setTool] = useState<DrawingKind | null>(null)
+  const [tool, setToolState] = useState<DrawingKind | null>(null)
   const [live, setLive] = useState(false)
   const [clearToken, setClearToken] = useState(0)
   const [toast, setToast] = useState('')
   const [status, setStatus] = useState<Record<string, CollectorStatus>>({})
-  const [overlay, setOverlay] = useState<Overlay | null>(null)
+  const [overlay, setOverlayState] = useState<Overlay | null>(null)
   const [trendTfs, setTrendTfs] = useState<Timeframe[]>([])
   const [drawings, setDrawings] = useState<readonly Drawing[]>([])
   const [price, setPrice] = useState<number | null>(null)
@@ -97,6 +100,59 @@ export default function App() {
 
   const update = (patch: Partial<Prefs>) => setPrefs((p) => ({ ...p, ...patch }))
   useEffect(() => localStorage.setItem(PREFS, JSON.stringify(prefs)), [prefs])
+
+  // ---- synchronisation entre onglets ---------------------------------------------------------------
+  // préférences modifiées dans un autre onglet : on les applique tout de suite
+  useEffect(() => {
+    const h = (e: StorageEvent) => { if (e.key === PREFS && e.newValue) setPrefs(loadPrefs()) }
+    window.addEventListener('storage', h)
+    return () => window.removeEventListener('storage', h)
+  }, [])
+  // outil de dessin et trades affichés : partagés (la boîte à outils et le graphique peuvent être séparés)
+  const setTool = (k: DrawingKind | null) => { setToolState(k); post({ type: 'tool', kind: k }) }
+  const setOverlay = (o: Overlay | null) => { setOverlayState(o); post({ type: 'overlay', overlay: o }) }
+  const latest = useRef({ drawings, zones, toolSignals, price, selected, live, simPositions, simOrders, tool, overlay })
+  useEffect(() => { latest.current = { drawings, zones, toolSignals, price, selected, live, simPositions, simOrders, tool, overlay } })
+  const chartState = () => {
+    const L = latest.current
+    return { type: 'chart' as const, drawings: plain([...L.drawings]) as unknown[], zones: L.zones, toolSignals: L.toolSignals, price: L.price, selected: [...L.selected], live: L.live }
+  }
+  useEffect(() => listen((m) => {
+    const L = latest.current
+    if (m.type === 'tool') setToolState(m.kind)
+    else if (m.type === 'overlay') setOverlayState(m.overlay as Overlay | null)
+    else if (m.type === 'hello') {
+      if (hasChart) post(chartState())
+      if (view !== 'graphique') post({ type: 'sim', positions: L.simPositions, orders: L.simOrders })
+      post({ type: 'tool', kind: L.tool }); post({ type: 'overlay', overlay: L.overlay })
+    } else if (m.type === 'chart' && !hasChart) {
+      setDrawings(m.drawings as Drawing[]); setZones(m.zones); setToolSignals(m.toolSignals); setPrice(m.price); setSelected(m.selected); setLive(m.live)
+    } else if (m.type === 'sim' && view === 'graphique') {
+      setSimPositions(m.positions); setSimOrders(m.orders)
+    } else if (m.type === 'simSignal' && view === 'outils') setSimSignal((n) => n + 1)
+    else if (m.type === 'cmd' && hasChart) {
+      const c = m.cmd as ChartCmd
+      if (c.name === 'clear') setClearToken(Date.now())
+      else (chartHandle.current?.[c.name] as ((...a: unknown[]) => void) | undefined)?.(...c.args)
+    }
+  }), []) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { post({ type: 'hello' }) }, [])
+  // l'onglet du graphique publie ce que la boîte à outils affiche
+  useEffect(() => { if (view === 'graphique') post(chartState()) }, [drawings, zones, toolSignals, price, selected, live]) // eslint-disable-line react-hooks/exhaustive-deps
+  // l'onglet des outils publie les positions simulées à dessiner sur le graphique
+  useEffect(() => { if (view === 'outils') post({ type: 'sim', positions: simPositions, orders: simOrders }) }, [simPositions, simOrders, view])
+  // dans l'onglet des outils, les commandes sur les objets sont envoyées à l'onglet du graphique
+  const remoteChart = useMemo(() => {
+    const send = (cmd: ChartCmd) => post({ type: 'cmd', cmd })
+    const h: ChartHandle = {
+      removeDrawing: (id) => send({ name: 'removeDrawing', args: [id] }),
+      setDrawingHidden: (id, hidden) => send({ name: 'setDrawingHidden', args: [id, hidden] }),
+      selectDrawing: (id) => send({ name: 'selectDrawing', args: [id] }),
+      freezeZone: (z) => send({ name: 'freezeZone', args: [z] }),
+      setDrawingTfs: (id, tfs) => send({ name: 'setDrawingTfs', args: [id, tfs] }),
+    }
+    return { current: h }
+  }, [])
 
   const onError = (e: unknown) => {
     if (e instanceof AuthError) { auth.clear(); setReady('login'); return }
@@ -143,13 +199,69 @@ export default function App() {
     timeframes, tf: prefs.tf, onTf: (tf: number) => update({ tf }),
     tool, onTool: setTool, magnet: prefs.magnet, onMagnet: (magnet: boolean) => update({ magnet }),
     onClearDrawings: () => {
-      if (window.confirm(`Effacer tous les dessins de ${prefs.symbol} ?`)) setClearToken(Date.now())
+      if (!window.confirm(`Effacer tous les dessins de ${prefs.symbol} ?`)) return
+      if (hasChart) setClearToken(Date.now()); else post({ type: 'cmd', cmd: { name: 'clear', args: [] } })
     },
     live,
   }
+  const openChartTab = () => window.open(viewUrl('graphique'), 'monitor-graphique')
+  const separate = () => { openChartTab(); window.location.href = viewUrl('outils') }
+  const together = () => { window.location.href = viewUrl('tout') }
+
+  const panels = {
+    watchlist: <Sidebar selected={prefs.symbol} onSelect={(symbol) => update({ symbol })} onError={onError} status={status.collector ?? null} />,
+    trends: <TrendsPanel selected={prefs.symbol} trendTfs={trendTfs} onSelect={(symbol) => update({ symbol })} onError={onError} />,
+    strategies: (
+      <StrategiesPanel
+        symbol={prefs.symbol} tf={prefs.tf} timeframes={timeframes}
+        hiddenSignals={prefs.hiddenSignals} onHiddenSignals={(hiddenSignals) => update({ hiddenSignals })}
+        showTrades={prefs.showTrades}
+        engineAlive={status.engine ? Boolean(status.engine.alive) : null}
+        onFocus={(symbol, tf) => update({ symbol, tf })}
+        onOverlay={setOverlay}
+        onError={onError}
+      />
+    ),
+  }
+  const toolbox = (
+    <Toolbox
+      tab={prefs.toolboxTab} onTab={(toolboxTab) => update({ toolboxTab })}
+      symbol={prefs.symbol} tf={prefs.tf} onTf={(tf) => update({ tf })} timeframes={timeframes} price={price}
+      indicators={prefs.indicators} onIndicators={(indicators) => update({ indicators })}
+      tool={tool} onTool={setTool} magnet={prefs.magnet} onMagnet={(magnet) => update({ magnet })}
+      drawings={drawings} chart={hasChart ? chartHandle : remoteChart} onClearDrawings={barProps.onClearDrawings}
+      accountId={prefs.simAccountId} onAccountId={(simAccountId) => update({ simAccountId })}
+      onSimPositions={setSimPositions} onSimOrders={setSimOrders} simSignal={simSignal}
+      measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
+      measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
+      fees={fees}
+      signalTools={prefs.signalTools} onSignalTools={(signalTools) => update({ signalTools })} toolSignals={toolSignals}
+      zoneSettings={prefs.zones} onZoneSettings={(z) => update({ zones: z })} zones={zones}
+      panels={panels}
+      onClose={view === 'outils' ? undefined : () => update({ toolbox: false })}
+    />
+  )
+
+  if (view === 'outils') {
+    return (
+      <div className="layout v-outils">
+        <TopBar {...barProps} />
+        <main className="main">
+          <div className="detached-bar">
+            <span className="muted small">Boîte à outils · le graphique est dans un autre onglet{live ? '' : ' (aucun onglet graphique ouvert ?)'}</span>
+            <span className="grow" />
+            <button onClick={openChartTab} title="Ouvrir (ou retrouver) l'onglet du graphique">⧉ Ouvrir le graphique</button>
+            <button onClick={together} title="Remettre le graphique et les outils dans cet onglet">Rassembler</button>
+          </div>
+          {toolbox}
+        </main>
+        {toast && <div className="toast">{toast}</div>}
+      </div>
+    )
+  }
 
   return (
-    <div className="layout">
+    <div className={`layout ${view === 'graphique' ? 'v-graphique' : ''}`}>
       <TopBar {...barProps} />
       <DrawBar {...barProps} />
       <main className="main">
@@ -158,8 +270,15 @@ export default function App() {
                   title="Bande de tendance multi-timeframe sous le graphique">Tendances</button>
           <button className={prefs.showTrades ? 'on' : ''} onClick={() => update({ showTrades: !prefs.showTrades })}
                   title="Afficher les trades du moteur (P = paper, D = démo)">Trades du moteur</button>
-          <button className={prefs.toolbox ? 'on' : ''} onClick={() => update({ toolbox: !prefs.toolbox })}
-                  title="Indicateurs, signaux, objets et trading simulé">🧰 Boîte à outils</button>
+          {view === 'tout' ? (
+            <>
+              <button className={prefs.toolbox ? 'on' : ''} onClick={() => update({ toolbox: !prefs.toolbox })}
+                      title="Watchlist, tendances, stratégies, indicateurs, signaux, objets et trading simulé">🧰 Boîte à outils</button>
+              <button onClick={separate} title="Ouvrir le graphique dans un nouvel onglet ; cet onglet garde la boîte à outils">⧉ Séparer</button>
+            </>
+          ) : (
+            <button onClick={together} title="Remettre la boîte à outils dans cet onglet">Rassembler ici</button>
+          )}
           {overlay && (
             <span className="flag">
               {overlay.label} · {overlay.trades.length} trades
@@ -194,7 +313,7 @@ export default function App() {
           handle={chartHandle}
           onDrawings={setDrawings}
           onPrice={setPrice}
-          onSim={() => setSimSignal((n) => n + 1)}
+          onSim={() => { setSimSignal((n) => n + 1); post({ type: 'simSignal' }) }}
           onToolDone={() => setTool(null)}
           onLive={setLive}
           onError={onError}
@@ -217,50 +336,9 @@ export default function App() {
             </div>
           )
         })()}
-        {prefs.toolbox && (
-          <Toolbox
-            tab={prefs.toolboxTab} onTab={(toolboxTab) => update({ toolboxTab })}
-            symbol={prefs.symbol} tf={prefs.tf} onTf={(tf) => update({ tf })} timeframes={timeframes} price={price}
-            indicators={prefs.indicators} onIndicators={(indicators) => update({ indicators })}
-            tool={tool} onTool={setTool} magnet={prefs.magnet} onMagnet={(magnet) => update({ magnet })}
-            drawings={drawings} chart={chartHandle} onClearDrawings={barProps.onClearDrawings}
-            accountId={prefs.simAccountId} onAccountId={(simAccountId) => update({ simAccountId })}
-            onSimPositions={setSimPositions} onSimOrders={setSimOrders} simSignal={simSignal}
-            measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
-            measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
-            fees={fees}
-            signalTools={prefs.signalTools} onSignalTools={(signalTools) => update({ signalTools })} toolSignals={toolSignals}
-            zoneSettings={prefs.zones} onZoneSettings={(z) => update({ zones: z })} zones={zones}
-            onClose={() => update({ toolbox: false })}
-          />
-        )}
+        {view === 'tout' && prefs.toolbox && toolbox}
         </div>
       </main>
-      <aside className="sidebar">
-        <div className="tabs">
-          <button className={prefs.tab === 'watchlist' ? 'on' : ''} onClick={() => update({ tab: 'watchlist' })}>Watchlist</button>
-          <button className={prefs.tab === 'trends' ? 'on' : ''} onClick={() => update({ tab: 'trends' })}>Tendances</button>
-          <button className={prefs.tab === 'strategies' ? 'on' : ''} onClick={() => update({ tab: 'strategies' })}>Stratégies</button>
-        </div>
-        {prefs.tab === 'trends' ? (
-          <TrendsPanel selected={prefs.symbol} trendTfs={trendTfs} onSelect={(symbol) => update({ symbol })} onError={onError} />
-        ) : prefs.tab === 'watchlist' ? (
-          <Sidebar selected={prefs.symbol} onSelect={(symbol) => update({ symbol })} onError={onError}
-                   status={status.collector ?? null} />
-        ) : (
-          <StrategiesPanel
-            symbol={prefs.symbol}
-            tf={prefs.tf}
-            timeframes={timeframes}
-            hiddenSignals={prefs.hiddenSignals} onHiddenSignals={(hiddenSignals) => update({ hiddenSignals })}
-            showTrades={prefs.showTrades}
-            engineAlive={status.engine ? Boolean(status.engine.alive) : null}
-            onFocus={(symbol, tf) => update({ symbol, tf })}
-            onOverlay={setOverlay}
-            onError={onError}
-          />
-        )}
-      </aside>
       {toast && <div className="toast">{toast}</div>}
     </div>
   )
