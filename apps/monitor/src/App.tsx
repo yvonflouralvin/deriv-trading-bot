@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimOrder, type SimPosition, type Timeframe } from './api'
 import Chart, { type ChartHandle } from './Chart'
 import type { IndicatorInstance } from './indicators'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { DEFAULT_ZONES, type Zone, type ZoneSettings } from './zones'
+import { METHOD_TFS, computeMethod } from './method'
+import type { Candle } from './api'
 import NumberField from './NumberField'
 import Toolbox, { type ToolboxTab } from './Toolbox'
 import Sidebar from './Sidebar'
@@ -13,10 +15,12 @@ import TrendsPanel from './Trends'
 import { DrawBar, TopBar } from './Toolbar'
 
 const PREFS = 'monitor.prefs'
+const NO_EVENTS: never[] = []
 interface Prefs {
   symbol: string
   tf: number
   hiddenSignals: number[]   // stratégies du moteur dont les signaux (trades) sont masqués sur le graphique
+  method: boolean           // méthode 4 UT : signaux affichés sur le graphique
   magnet: boolean
   tab: 'watchlist' | 'trends' | 'strategies'
   showTrades: boolean
@@ -32,7 +36,7 @@ interface Prefs {
 type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrade[] }
 
 function loadPrefs(): Prefs {
-  const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
+  const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], method: false, magnet: true, tab: 'watchlist', showTrades: true, trendBand: true,
     indicators: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
     measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES }
   try {
@@ -89,6 +93,24 @@ export default function App() {
   const chartHandle = useRef<ChartHandle | null>(null)
   const [acctFees, setAcctFees] = useState<{ id: number; fees: FeeModel } | null>(null)
   const fees = acctFees && acctFees.id === prefs.simAccountId ? acctFees.fees : null
+
+  // ---- méthode 4 UT : bougies Daily, H4, H1, 15m rechargées chaque minute quand la méthode est affichée ou consultée
+  const methodOn = prefs.method || (prefs.toolbox && prefs.toolboxTab === 'method')
+  const [methodData, setMethodData] = useState<{ symbol: string; data: Record<number, Candle[]> } | null>(null)
+  useEffect(() => {
+    if (!methodOn || ready !== 'ok') return
+    let stop = false
+    const sym = prefs.symbol
+    const load = () => Promise.all(METHOD_TFS.map((tf) => api.candles(sym, tf, undefined, tf === 86400 ? 400 : 1500)))
+      .then((l) => { if (!stop) setMethodData({ symbol: sym, data: Object.fromEntries(METHOD_TFS.map((tf, i) => [tf, l[i]])) }) })
+      .catch(onError)
+    load()
+    const id = window.setInterval(load, 60_000)
+    return () => { stop = true; window.clearInterval(id) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [methodOn, prefs.symbol, ready])
+  const method = useMemo(() => (methodOn && methodData && methodData.symbol === prefs.symbol ? computeMethod(methodData.data) : null),
+                         [methodOn, methodData, prefs.symbol])
 
   const update = (patch: Partial<Prefs>) => setPrefs((p) => ({ ...p, ...patch }))
   useEffect(() => localStorage.setItem(PREFS, JSON.stringify(prefs)), [prefs])
@@ -170,6 +192,7 @@ export default function App() {
           tool={tool}
           magnet={prefs.magnet}
           hiddenSignals={prefs.hiddenSignals}
+          methodEvents={prefs.method && method ? method.events[prefs.tf] ?? [] : NO_EVENTS}
           clearToken={clearToken}
           overlay={overlay}
           showTrades={prefs.showTrades}
@@ -213,7 +236,7 @@ export default function App() {
         {prefs.toolbox && (
           <Toolbox
             tab={prefs.toolboxTab} onTab={(toolboxTab) => update({ toolboxTab })}
-            symbol={prefs.symbol} tf={prefs.tf} timeframes={timeframes} price={price}
+            symbol={prefs.symbol} tf={prefs.tf} onTf={(tf) => update({ tf })} timeframes={timeframes} price={price}
             indicators={prefs.indicators} onIndicators={(indicators) => update({ indicators })}
             tool={tool} onTool={setTool} magnet={prefs.magnet} onMagnet={(magnet) => update({ magnet })}
             drawings={drawings} chart={chartHandle} onClearDrawings={barProps.onClearDrawings}
@@ -222,6 +245,8 @@ export default function App() {
             measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
             measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
             fees={fees}
+            method={method} methodShown={prefs.method} onMethodShown={(m) => update({ method: m })}
+            onAddIndicators={(l) => update({ indicators: [...prefs.indicators, ...l] })}
             zoneSettings={prefs.zones} onZoneSettings={(z) => update({ zones: z })} zones={zones}
             onClose={() => update({ toolbox: false })}
           />

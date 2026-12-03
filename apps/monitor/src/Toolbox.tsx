@@ -10,8 +10,9 @@ import { drawingTfs } from './drawingVis'
 import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
 import type { Zone, ZoneSettings } from './zones'
+import { D1, H1, H4, M15, SETTINGS, H1_TEXT, type MethodEvent, type MethodResult, type Side } from './method'
 
-export type ToolboxTab = 'indicators' | 'objects' | 'trading'
+export type ToolboxTab = 'indicators' | 'objects' | 'trading' | 'method'
 
 // ---- outils de dessin proposés --------------------------------------------------
 const OBJECT_TOOLS: { kind: DrawingKind; icon: string; label: string; group: string }[] = [
@@ -58,6 +59,7 @@ interface Props {
   onTab: (t: ToolboxTab) => void
   symbol: string
   tf: number
+  onTf: (tf: number) => void
   timeframes: Timeframe[]
   price: number | null
   indicators: IndicatorInstance[]
@@ -82,6 +84,10 @@ interface Props {
   zoneSettings: ZoneSettings
   onZoneSettings: (z: ZoneSettings) => void
   zones: Zone[]
+  method: MethodResult | null
+  methodShown: boolean
+  onMethodShown: (on: boolean) => void
+  onAddIndicators: (l: IndicatorInstance[]) => void
   onClose: () => void
 }
 
@@ -93,6 +99,7 @@ export default function Toolbox(p: Props) {
           <button className={p.tab === 'indicators' ? 'on' : ''} onClick={() => p.onTab('indicators')}>Indicateurs</button>
           <button className={p.tab === 'objects' ? 'on' : ''} onClick={() => p.onTab('objects')}>Objets</button>
           <button className={p.tab === 'trading' ? 'on' : ''} onClick={() => p.onTab('trading')}>Trading</button>
+          <button className={p.tab === 'method' ? 'on' : ''} onClick={() => p.onTab('method')}>Méthode</button>
         </div>
         <button title="Fermer la boîte à outils" onClick={p.onClose}>✕</button>
       </div>
@@ -100,6 +107,7 @@ export default function Toolbox(p: Props) {
         {p.tab === 'indicators' && <IndicatorsTab {...p} />}
         {p.tab === 'objects' && <ObjectsTab {...p} />}
         {p.tab === 'trading' && <TradingTab {...p} />}
+        {p.tab === 'method' && <MethodTab {...p} />}
       </div>
     </aside>
   )
@@ -347,6 +355,83 @@ function MeasureCard(p: Props & { drawing: Drawing }) {
       </table>
       <p className="muted small">Frais : {p.fees ? 'réglages du compte simulé sélectionné' : 'modèle Deriv (0,024 % du nominal), aucun compte sélectionné'}.</p>
     </div>
+  )
+}
+
+// =============================================================================== méthode 4 UT
+const sideTxt = (s: Side | null) => (s === 'up' ? '▲ haussier' : s === 'down' ? '▼ baissier' : '— neutre')
+const sideCls = (s: Side | null) => (s === 'up' ? 'up' : s === 'down' ? 'down' : 'muted')
+const when = (t: number) => new Date(t * 1000).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+
+function MethodTab(p: Props) {
+  const m = p.method
+  const hasMethodInd = p.indicators.some((i) => i.uid.startsWith('methode-'))
+  const addIndicators = () => {
+    const mk = (id: string, uid: string, params: Record<string, number>, tfs: number[]) => ({ ...newIndicator(id), uid: `methode-${uid}`, params, tfs })
+    p.onAddIndicators([
+      mk('bb', 'bb', { n: SETTINGS.ma, k: SETTINGS.bbK }, [H1]),
+      mk('sma', 'sma50', { n: SETTINGS.maSlow }, [H1]),
+      mk('rsi', 'rsi', { n: SETTINGS.rsi, hi: SETTINGS.rsiHi, lo: SETTINGS.rsiLo }, [M15]),
+    ])
+  }
+  const layer = (tf: number, title: string, question: string, side: Side | null, text: string, ev: MethodEvent | null, extra?: string) => (
+    <div key={tf} className={`layer ${p.tf === tf ? 'cur' : ''}`}>
+      <div className="layer-head">
+        <button className="link" title="Afficher cette unité de temps" onClick={() => p.onTf(tf)}>{title}</button>
+        <span className="muted small">{question}</span>
+        <span className="grow" />
+        <b className={sideCls(side)}>{sideTxt(side)}</b>
+      </div>
+      <div className="small">{text}</div>
+      {ev && <div className="muted small">{ev.name} · {when(ev.time)}{ev.detail ? ` · ${ev.detail}` : ''}</div>}
+      {extra && <div className="muted small">{extra}</div>}
+    </div>
+  )
+  return (
+    <>
+      <p className="muted small">
+        Lecture descendante, une question par unité de temps, réglages classiques. Signaux calculés sur les bougies
+        <b> clôturées</b> uniquement. C'est un outil d'<b>observation</b> : rien n'est tradé et rien n'est encore validé statistiquement.
+      </p>
+      <div className="tb-row">
+        <label className="check"><input type="checkbox" checked={p.methodShown} onChange={(e) => p.onMethodShown(e.target.checked)} />
+          Afficher les signaux sur le graphique</label>
+        <span className="grow" />
+        <button disabled={hasMethodInd} title={hasMethodInd ? 'Déjà ajoutés' : undefined} onClick={addIndicators}>+ Indicateurs de la méthode</button>
+      </div>
+      {!m ? <p className="muted">Chargement des bougies Daily, H4, H1 et 15m…</p> : (
+        <>
+          <div className={`verdict ${sideCls(m.verdict.side)} ${m.verdict.score === 4 ? 'strong' : ''}`}>
+            <strong>{m.verdict.score > 0 ? `${m.verdict.score}/4` : '0/4'}</strong> {m.verdict.text}
+          </div>
+          <div className="layers">
+              {layer(D1, 'Daily — biais', 'Dans quel sens ? (bougies)', m.bias.side, m.bias.text, m.bias.event)}
+              {layer(H4, 'H4 — lieu', 'Où attendre le prix ? (figures, zones)', m.location.side, m.location.text, m.location.figure,
+                     m.location.zone ? `zone ${m.location.zone.low.toFixed(5)} – ${m.location.zone.high.toFixed(5)}` : undefined)}
+              {layer(H1, 'H1 — état', 'Repli ou compression ? (MM 20/50, Bollinger)',
+                     m.h1 === 'repli-haussier' ? 'up' : m.h1 === 'repli-baissier' ? 'down' : null, H1_TEXT[m.h1], null)}
+              {layer(M15, '15m — déclencheur', 'Est-ce le moment ? (RSI 14 : 30 / 70)', m.trigger.side, m.trigger.text, m.trigger.event)}
+          </div>
+          <div className="tb-title">Derniers déclencheurs 15m ({m.signals.length})</div>
+          <p className="muted small">Score = étages alignés dans le sens du signal à son heure (Daily · H4 · H1 · 15m). ★ = 4/4.</p>
+          <table className="tb-table">
+            <tbody>
+              {m.signals.slice(-12).reverse().map((s) => (
+                <tr key={s.time}>
+                  <td>{when(s.time)}</td>
+                  <td className={sideCls(s.side)}>{s.side === 'up' ? '▲ achat' : '▼ vente'}</td>
+                  <td className={s.strong ? 'up' : ''}>{s.strong ? '★ ' : ''}{s.score}/4</td>
+                  <td className="muted small">{s.detail}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="muted small">
+            Sur le graphique : bougies en 1D, figures en 4h, replis et compressions en 1h, déclencheurs avec leur score en 15m.
+          </p>
+        </>
+      )}
+    </>
   )
 }
 
