@@ -23,8 +23,8 @@ import {
 } from './api'
 import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
-import type { MethodEvent } from './method'
-import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
+import { MEASURE_KINDS, pipSize, tradeCalc, usd, type FeeModel } from './instruments'
+import { computeSignals, signalToolDef, type SignalInstance, type SignalResult } from './signals'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
 
 /** commandes de la boîte à outils sur les objets dessinés */
@@ -44,7 +44,8 @@ interface Props {
   tool: DrawingKind | null
   magnet: boolean
   hiddenSignals: number[]           // stratégies du moteur dont les trades ne sont pas affichés
-  methodEvents: MethodEvent[]       // méthode 4 UT : signaux de l'UT affichée
+  signalTools: SignalInstance[]     // outils de signaux (onglet Signaux)
+  onToolSignals?: (r: SignalResult[]) => void
   clearToken: number
   overlay: { label: string; symbol: string; tf: number; trades: BacktestTrade[] } | null
   showTrades: boolean
@@ -84,6 +85,7 @@ export default function Chart(p: Props) {
   const posLines = useRef<IPriceLine[]>([])
   const zonesPrim = useRef<ZonesPrimitive | null>(null)
   const zonesKey = useRef('')
+  const signalsKey = useRef('')
   const selectedIds = useRef<readonly string[]>([])     // objets sélectionnés (les mesures n'affichent leurs chiffres qu'au clic)
   const drawings = useRef<DrawingManager | null>(null)
   const feed = useRef<LiveFeed | null>(null)
@@ -541,7 +543,7 @@ export default function Chart(p: Props) {
   useEffect(() => { if (p.clearToken) drawings.current?.clear() }, [p.clearToken])
 
   // ---- stratégies --------------------------------------------------------------
-  useEffect(() => { redrawMarkers() }, [p.hiddenSignals, p.overlay, p.showTrades, p.methodEvents]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { redrawMarkers() }, [p.hiddenSignals, p.overlay, p.showTrades, p.signalTools]) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Marqueurs : trades du moteur (sauf stratégies masquées), historique affiché à la demande, trades simulés. */
   function redrawMarkers() {
@@ -566,17 +568,26 @@ export default function Chart(p: Props) {
         })
       }
     }
-    // méthode 4 UT : bougies (1D), figures (4h), replis / compressions (1h), déclencheurs RSI avec score (15m)
-    for (const e of L.methodEvents) {
-      if (e.tf !== tf || e.time < first) continue
-      const col = e.side === 'up' ? (e.strong || e.score == null ? '#26a69a' : '#26a69a99') : e.side === 'down' ? (e.strong || e.score == null ? '#ef5350' : '#ef535099') : '#ffb74d'
-      m.push({
-        time: t(e.time),
-        position: e.side === 'up' ? 'belowBar' : e.side === 'down' ? 'aboveBar' : 'inBar',
-        shape: e.side === 'up' ? 'arrowUp' : e.side === 'down' ? 'arrowDown' : 'circle',
-        color: col, text: e.strong ? `★ ${e.short}` : e.short, size: e.strong ? 2 : 1,
-      })
+    // outils de signaux : entrée (flèche) et sortie simulée (rond + pips)
+    const results: SignalResult[] = []
+    for (const s of L.signalTools) {
+      const d = signalToolDef(s.id)
+      if (!d || !s.visible || !shownOnTf(s.tfs, tf) || bars.current.length < 3) continue
+      const r = computeSignals(s, bars.current, pipSize(view.current.symbol), tf)
+      if (!r) continue
+      results.push(r)
+      for (const x of r.list) {
+        const up = x.side === 'up'
+        m.push({ time: t(x.time), position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown',
+                 color: up ? d.color.up : d.color.down, text: d.short })
+        if (x.exit) {
+          m.push({ time: t(x.exit.time), position: up ? 'aboveBar' : 'belowBar', shape: 'circle',
+                   color: x.exit.pips > 0 ? '#26a69a' : '#ef5350', text: `${x.exit.pips > 0 ? '+' : ''}${x.exit.pips.toFixed(0)}` })
+        }
+      }
     }
+    const key = `${view.current.symbol}|${tf}|${JSON.stringify(L.signalTools)}|` + results.map((r) => `${r.uid}:${r.bars}:${r.list.length}:${r.stats.trades}:${r.stats.open}:${r.list[r.list.length - 1]?.time ?? 0}`).join(',')
+    if (key !== signalsKey.current) { signalsKey.current = key; L.onToolSignals?.(results) }
     if (L.overlay && L.overlay.symbol === view.current.symbol && L.overlay.tf === tf) {
       for (const bt of L.overlay.trades) {
         if (bt.time < first) continue
