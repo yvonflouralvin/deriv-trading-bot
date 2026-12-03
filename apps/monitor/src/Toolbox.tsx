@@ -1,7 +1,7 @@
 // Boîte à outils du graphique : indicateurs, objets dessinés, trading simulé.
 // Le trading est SIMULÉ par le serveur (aucun ordre n'est envoyé à Deriv).
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, type Timeframe, type CommissionMode, type OrderType, type SimAccount, type SimLedger, type SimOrder, type SimPosition, type SimSettings } from './api'
 import NumberField from './NumberField'
@@ -12,7 +12,11 @@ import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor,
 import type { Zone, ZoneSettings } from './zones'
 import { SIGNAL_TOOLS, newSignalTool, signalToolDef, signalToolLabel, type SignalInstance, type SignalResult } from './signals'
 
-export type ToolboxTab = 'indicators' | 'signals' | 'objects' | 'trading'
+export type ToolboxTab = 'watchlist' | 'trends' | 'strategies' | 'indicators' | 'signals' | 'objects' | 'trading'
+const TABS: { id: ToolboxTab; label: string }[] = [
+  { id: 'watchlist', label: 'Watchlist' }, { id: 'trends', label: 'Tendances' }, { id: 'strategies', label: 'Stratégies' },
+  { id: 'indicators', label: 'Indicateurs' }, { id: 'signals', label: 'Signaux' }, { id: 'objects', label: 'Objets' }, { id: 'trading', label: 'Trading' },
+]
 
 // ---- outils de dessin proposés --------------------------------------------------
 const OBJECT_TOOLS: { kind: DrawingKind; icon: string; label: string; group: string }[] = [
@@ -87,22 +91,22 @@ interface Props {
   signalTools: SignalInstance[]
   onSignalTools: (l: SignalInstance[]) => void
   toolSignals: SignalResult[]
-  onClose: () => void
+  /** panneaux venus de l'ancienne colonne de droite (watchlist, tendances, stratégies) */
+  panels: Record<'watchlist' | 'trends' | 'strategies', ReactNode>
+  onClose?: () => void
 }
 
 export default function Toolbox(p: Props) {
   return (
     <aside className="toolbox">
       <div className="tb-head">
-        <div className="tabs">
-          <button className={p.tab === 'indicators' ? 'on' : ''} onClick={() => p.onTab('indicators')}>Indicateurs</button>
-          <button className={p.tab === 'signals' ? 'on' : ''} onClick={() => p.onTab('signals')}>Signaux</button>
-          <button className={p.tab === 'objects' ? 'on' : ''} onClick={() => p.onTab('objects')}>Objets</button>
-          <button className={p.tab === 'trading' ? 'on' : ''} onClick={() => p.onTab('trading')}>Trading</button>
+        <div className="tabs tb-tabs">
+          {TABS.map((x) => <button key={x.id} className={p.tab === x.id ? 'on' : ''} onClick={() => p.onTab(x.id)}>{x.label}</button>)}
         </div>
-        <button title="Fermer la boîte à outils" onClick={p.onClose}>✕</button>
+        {p.onClose && <button title="Fermer la boîte à outils" onClick={p.onClose}>✕</button>}
       </div>
-      <div className="tb-body">
+      <div className={`tb-body ${p.tab === 'watchlist' || p.tab === 'trends' || p.tab === 'strategies' ? 'panel' : ''}`}>
+        {(p.tab === 'watchlist' || p.tab === 'trends' || p.tab === 'strategies') && p.panels[p.tab]}
         {p.tab === 'indicators' && <IndicatorsTab {...p} />}
         {p.tab === 'signals' && <SignalsTab {...p} />}
         {p.tab === 'objects' && <ObjectsTab {...p} />}
@@ -265,6 +269,22 @@ function SignalsTab(p: Props) {
                   ))}
                 </div>
                 <TfPicker value={s.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(s.uid, { tfs: v ?? undefined })} />
+                {s.id === 'rsi-bol' && (() => {
+                  const rsiUid = `sig-${s.uid}-rsi`, bbUid = `sig-${s.uid}-bb`
+                  const has = p.indicators.some((i) => i.uid === rsiUid || i.uid === bbUid)
+                  const want: IndicatorInstance[] = [
+                    { ...newIndicator('rsi'), uid: rsiUid, params: { n: q.rsi, lo: q.buy, hi: q.sell, mid: 50 }, tfs: s.tfs },
+                    { ...newIndicator('bb'), uid: bbUid, params: { n: q.bb, k: q.k }, tfs: s.tfs },
+                  ]
+                  return (
+                    <div className="tb-row">
+                      <button onClick={() => p.onIndicators([...p.indicators.filter((i) => i.uid !== rsiUid && i.uid !== bbUid), ...want])}
+                              title="Ajoute (ou met à jour) un RSI avec les niveaux de l'outil et ses bandes de Bollinger">
+                        {has ? '↻ Mettre à jour le RSI et les bandes' : '+ Tracer le RSI (niveaux de l\'outil) et les bandes'}</button>
+                      {has && <button onClick={() => p.onIndicators(p.indicators.filter((i) => i.uid !== rsiUid && i.uid !== bbUid))}>Retirer</button>}
+                    </div>
+                  )
+                })()}
                 {!s.visible || !here ? <p className="muted small">Outil masqué sur cette unité de temps : pas de signaux calculés.</p> : !r ? <p className="muted small">Calcul…</p> : (
                   <>
                     <div className="tb-title">Bilan sur l'historique affiché ({p.symbol} · {tfLabel} · {r.bars} bougies)</div>
