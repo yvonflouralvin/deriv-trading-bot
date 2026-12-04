@@ -25,6 +25,7 @@ import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
 import { MEASURE_KINDS, pipSize, tradeCalc, usd, type FeeModel } from './instruments'
 import { computeSignals, signalToolDef, type SignalInstance, type SignalResult } from './signals'
+import { invertBars, projectionStats, type ProjectionInstance, type ProjectionStats } from './projection'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
 
 /** commandes de la boîte à outils sur les objets dessinés */
@@ -46,6 +47,8 @@ interface Props {
   hiddenSignals: number[]           // stratégies du moteur dont les trades ne sont pas affichés
   signalTools: SignalInstance[]     // outils de signaux (onglet Signaux)
   onToolSignals?: (r: SignalResult[]) => void
+  projections: ProjectionInstance[]   // autres actifs superposés (onglet Projection)
+  onProjectionStats?: (s: ProjectionStats[]) => void
   clearToken: number
   overlay: { label: string; symbol: string; tf: number; trades: BacktestTrade[] } | null
   showTrades: boolean
@@ -86,6 +89,9 @@ export default function Chart(p: Props) {
   const zonesPrim = useRef<ZonesPrimitive | null>(null)
   const zonesKey = useRef('')
   const signalsKey = useRef('')
+  const projData = useRef<Map<string, Candle[]>>(new Map())            // `${actif}|${UT}` -> bougies de l'actif projeté
+  const projSeries = useRef<Map<string, { key: string; s: ISeriesApi<SeriesType> }>>(new Map())
+  const projStatsKey = useRef('')
   const selectedIds = useRef<readonly string[]>([])     // objets sélectionnés (les mesures n'affichent leurs chiffres qu'au clic)
   const drawings = useRef<DrawingManager | null>(null)
   const feed = useRef<LiveFeed | null>(null)
@@ -162,9 +168,9 @@ export default function Chart(p: Props) {
 
     c.subscribeCrosshairMove((param) => {
       const d = param.seriesData.get(s) as Candle | undefined
-      // la bougie d'origine (avec son volume) : même indice que dans la série
-      const full = d && param.logical != null ? bars.current[Math.round(param.logical)] : undefined
-      setLegend((full && full.open === d?.open ? full : d) ?? bars.current[bars.current.length - 1] ?? null)
+      // la bougie d'origine (avec son volume), retrouvée par son heure
+      const full = d ? findBar(Number(d.time)) : undefined
+      setLegend(full ?? d ?? bars.current[bars.current.length - 1] ?? null)
     })
 
     // Charger plus d'historique quand on fait défiler vers la gauche
@@ -186,6 +192,7 @@ export default function Chart(p: Props) {
           s.setData(bars.current.map((b) => ({ ...b, time: t(b.time) })))
           redrawMarkers()
           renderIndicators()
+          renderProjections()
           setCount(bars.current.length)
           loadTrends(bars.current[0].time)
         })
@@ -207,6 +214,17 @@ export default function Chart(p: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  function findBar(time: number): Candle | undefined {
+    const b = bars.current
+    let lo = 0, hi = b.length - 1
+    while (lo <= hi) {
+      const m = (lo + hi) >> 1
+      if (b[m].time === time) return b[m]
+      if (b[m].time < time) lo = m + 1; else hi = m - 1
+    }
+    return undefined
+  }
 
   /** Bougies triées par date, sans doublon (la dernière version d'une bougie l'emporte). lightweight-charts ne le
    *  vérifie pas en production : des données en désordre faisaient planter le dessin plus tard (« Value is null »). */
@@ -262,6 +280,7 @@ export default function Chart(p: Props) {
     // le chargement faisaient planter lightweight-charts au survol de la souris (« Value is null »)
     window.clearTimeout(derivedTimer.current); derivedTimer.current = undefined
     indSeries.current.series.forEach((x) => x.setData([]))
+    projSeries.current.forEach((e) => e.s.setData([]))
     markers.current?.setMarkers([])
     zonesPrim.current?.setZones([])
     series.current?.setData([])
@@ -291,6 +310,7 @@ export default function Chart(p: Props) {
         setCount(candles.length)
         redrawMarkers()
         renderIndicators()
+        loadProjections()
         if (candles.length) latest.current.onPrice?.(candles[candles.length - 1].close)
         if (candles.length) loadTrends(candles[0].time)
         if (candles.length) {
@@ -463,7 +483,7 @@ export default function Chart(p: Props) {
       derivedTimer.current = undefined
       derivedLast.current = performance.now()
       cancelAnimationFrame(indFrame.current)
-      indFrame.current = requestAnimationFrame(() => { redrawMarkers(); renderIndicators() })
+      indFrame.current = requestAnimationFrame(() => { redrawMarkers(); renderIndicators(); renderProjections() })
     }, wait)
   }
   useEffect(() => () => window.clearTimeout(derivedTimer.current), [])
@@ -521,6 +541,84 @@ export default function Chart(p: Props) {
       }
     }
   }
+
+  // ---- projection : autres actifs superposés -------------------------------------
+  /** Charge les bougies des actifs projetés (même UT) ; `recent` : seulement les dernières, pour suivre le direct. */
+  function loadProjections(recent = false) {
+    const v = view.current
+    const syms = [...new Set(latest.current.projections.filter((x) => x.visible && x.symbol !== v.symbol).map((x) => x.symbol))]
+    for (const sym of syms) {
+      const key = `${sym}|${v.tf}`, have = projData.current.get(key)
+      if (have && !recent) continue
+      if (!have && recent) continue
+      const limit = have ? 10 : Math.min(5000, Math.max(1500, bars.current.length + 50))
+      const tf = v.tf
+      api.candles(sym, tf, undefined, limit).then((got) => {
+        const m = new Map((projData.current.get(key) ?? []).map((b) => [b.time, b]))
+        for (const b of got) m.set(b.time, b)
+        projData.current.set(key, [...m.values()].sort((a, b) => a.time - b.time))
+        if (tf === view.current.tf) renderProjections()
+      }).catch(latest.current.onError)
+    }
+    renderProjections()
+  }
+
+  function renderProjections() {
+    const c = chart.current
+    if (!c) return
+    const v = view.current, L = latest.current
+    const list = L.projections.filter((x) => x.visible && x.symbol !== v.symbol)
+    const skey = (x: ProjectionInstance) => `${x.mode}|${x.scale}|${x.color}|${x.label}|${x.invert}`
+    for (const [uid, e] of projSeries.current) {
+      const x = list.find((y) => y.uid === uid)
+      if (!x || skey(x) !== e.key) { c.removeSeries(e.s); projSeries.current.delete(uid) }
+    }
+    // uniquement aux heures des bougies du graphique : pas de trous ajoutés quand un seul des deux marchés cote
+    const times = new Set(bars.current.map((b) => b.time))
+    const stats: ProjectionStats[] = []
+    let left = false
+    for (const x of list) {
+      let e = projSeries.current.get(x.uid)
+      if (!e) {
+        const opts = { priceScaleId: x.scale === 'left' ? 'left' : x.uid, title: `${x.label}${x.invert ? ' (inversé)' : ''}`,
+                       priceLineVisible: false, lastValueVisible: true }
+        const sr = x.mode === 'candles'
+          ? c.addSeries(CandlestickSeries, { ...opts, upColor: x.color, downColor: 'rgba(0,0,0,0)', borderVisible: true,
+                                             borderUpColor: x.color, borderDownColor: x.color, wickUpColor: x.color, wickDownColor: x.color })
+          : c.addSeries(LineSeries, { ...opts, color: x.color, lineWidth: 2, crosshairMarkerVisible: false })
+        if (x.scale !== 'left') c.priceScale(x.uid).applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } })
+        e = { key: skey(x), s: sr }
+        projSeries.current.set(x.uid, e)
+      }
+      if (x.scale === 'left') left = true
+      const data = projData.current.get(`${x.symbol}|${v.tf}`)
+      if (!data || !bars.current.length) { e.s.setData([]); continue }
+      const shown = (x.invert ? invertBars(data) : data).filter((b) => times.has(b.time))
+      const last = Math.abs(shown[shown.length - 1]?.close ?? 1)
+      const dec = last < 10 ? 5 : last < 1000 ? 3 : 2
+      e.s.applyOptions({ priceFormat: { type: 'price', precision: dec, minMove: 10 ** -dec } })
+      // heures du graphique où l'actif projeté ne cote pas (ex. US 500 la nuit) : le segment qui enjambe
+      // l'interruption est transparent, pour ne pas tracer un faux mouvement
+      const idx = new Map(bars.current.map((b, i) => [b.time, i]))
+      e.s.setData(shown.map((b, k) => {
+        if (x.mode === 'candles') return { time: t(b.time), open: b.open, high: b.high, low: b.low, close: b.close }
+        // la couleur d'un point s'applique au segment qui le suit
+        const gap = k < shown.length - 1 && idx.get(shown[k + 1].time)! - idx.get(b.time)! > 1
+        return gap ? { time: t(b.time), value: b.close, color: 'rgba(0,0,0,0)' } : { time: t(b.time), value: b.close }
+      }))
+      stats.push(projectionStats(x.uid, x.symbol, v.tf, bars.current, data, x.invert))
+    }
+    c.priceScale('left').applyOptions({ visible: left, borderColor: '#2a2e39' })
+    const key = JSON.stringify(stats.map((s) => [s.uid, s.tf, s.n, s.r.toFixed(4)]))
+    if (key !== projStatsKey.current) { projStatsKey.current = key; L.onProjectionStats?.(stats) }
+  }
+
+  useEffect(() => { loadProjections() }, [p.projections]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const id = window.setInterval(() => loadProjections(true), 15_000)     // suivre le direct des actifs projetés
+    return () => window.clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // ---- positions simulées : lignes d'entrée / SL / TP ----------------------------
   useEffect(() => {

@@ -7,6 +7,7 @@
 import type { DrawingKind } from 'lightweight-charts-drawing'
 import type { SimOrder, SimPosition } from './api'
 import type { ChartHandle } from './Chart'
+import type { ProjectionStats } from './projection'
 import type { SignalResult } from './signals'
 import type { Zone } from './zones'
 
@@ -26,7 +27,7 @@ export type ChartCmd = { [K in keyof ChartHandle]: { name: K; args: Parameters<C
 
 export type SyncMsg =
   | { type: 'hello' }                                           // un onglet s'ouvre : demande l'état des autres
-  | { type: 'chart'; drawings: unknown[]; zones: Zone[]; toolSignals: SignalResult[]; price: number | null; selected: string[]; live: boolean }
+  | { type: 'chart'; drawings: unknown[]; zones: Zone[]; toolSignals: SignalResult[]; projStats?: ProjectionStats[]; price: number | null; selected: string[]; live: boolean }
   | { type: 'sim'; positions: SimPosition[]; orders: SimOrder[] }
   | { type: 'simSignal' }                                       // événement du trading simulé reçu par le graphique
   | { type: 'tool'; kind: DrawingKind | null }
