@@ -11,11 +11,12 @@ import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
 import type { Zone, ZoneSettings } from './zones'
 import { SIGNAL_TOOLS, newSignalTool, signalToolDef, signalToolLabel, type SignalInstance, type SignalResult } from './signals'
+import { corrText, leadText, newProjection, type ProjectionInstance, type ProjectionStats } from './projection'
 
-export type ToolboxTab = 'watchlist' | 'trends' | 'strategies' | 'indicators' | 'signals' | 'objects' | 'trading'
+export type ToolboxTab = 'watchlist' | 'trends' | 'strategies' | 'indicators' | 'signals' | 'projection' | 'objects' | 'trading'
 const TABS: { id: ToolboxTab; label: string }[] = [
   { id: 'watchlist', label: 'Watchlist' }, { id: 'trends', label: 'Tendances' }, { id: 'strategies', label: 'Stratégies' },
-  { id: 'indicators', label: 'Indicateurs' }, { id: 'signals', label: 'Signaux' }, { id: 'objects', label: 'Objets' }, { id: 'trading', label: 'Trading' },
+  { id: 'indicators', label: 'Indicateurs' }, { id: 'signals', label: 'Signaux' }, { id: 'projection', label: 'Projection' }, { id: 'objects', label: 'Objets' }, { id: 'trading', label: 'Trading' },
 ]
 
 // ---- outils de dessin proposés --------------------------------------------------
@@ -91,6 +92,9 @@ interface Props {
   signalTools: SignalInstance[]
   onSignalTools: (l: SignalInstance[]) => void
   toolSignals: SignalResult[]
+  projections: ProjectionInstance[]
+  onProjections: (l: ProjectionInstance[]) => void
+  projStats: ProjectionStats[]
   /** panneaux venus de l'ancienne colonne de droite (watchlist, tendances, stratégies) */
   panels: Record<'watchlist' | 'trends' | 'strategies', ReactNode>
   onClose?: () => void
@@ -109,6 +113,7 @@ export default function Toolbox(p: Props) {
         {(p.tab === 'watchlist' || p.tab === 'trends' || p.tab === 'strategies') && p.panels[p.tab]}
         {p.tab === 'indicators' && <IndicatorsTab {...p} />}
         {p.tab === 'signals' && <SignalsTab {...p} />}
+        {p.tab === 'projection' && <ProjectionTab {...p} />}
         {p.tab === 'objects' && <ObjectsTab {...p} />}
         {p.tab === 'trading' && <TradingTab {...p} />}
       </div>
@@ -316,6 +321,104 @@ function SignalsTab(p: Props) {
                         </tbody>
                       </table>
                     )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+// ---- projection : un autre actif superposé au graphique ------------------------------
+function ProjectionTab(p: Props) {
+  const [watch, setWatch] = useState<{ symbol: string; display_name: string }[]>([])
+  const [pick, setPick] = useState('')
+  const [open, toggle] = useOpen()
+  useEffect(() => { api.watchlist().then((w) => setWatch(w.map((x) => ({ symbol: x.symbol, display_name: x.display_name })))).catch(() => {}) }, [])
+  const choices = watch.filter((w) => w.symbol !== p.symbol)
+  const sel = choices.find((w) => w.symbol === pick) ?? choices[0]
+  const upd = (uid: string, patch: Partial<ProjectionInstance>) => p.onProjections(p.projections.map((x) => (x.uid === uid ? { ...x, ...patch } : x)))
+  const mainName = watch.find((w) => w.symbol === p.symbol)?.display_name ?? p.symbol
+  const tfLabel = p.timeframes.find((t) => t.tf === p.tf)?.label ?? `${p.tf}s`
+  const f2 = (v: number) => (Number.isFinite(v) ? v.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—')
+  return (
+    <>
+      <div className="tb-row">
+        <select value={sel?.symbol ?? ''} onChange={(e) => setPick(e.target.value)}>
+          {choices.map((w) => <option key={w.symbol} value={w.symbol}>{w.display_name}</option>)}
+        </select>
+        <button className="primary" disabled={!sel} onClick={() => {
+          if (!sel) return
+          const n = newProjection(sel.symbol, sel.display_name, p.projections)
+          p.onProjections([...p.projections, n]); toggle(n.uid)
+        }}>+ Projeter</button>
+      </div>
+      <p className="muted small">Superpose un autre actif de la watchlist sur le graphique, à la même unité de temps, avec sa propre
+        échelle : on compare la forme des mouvements. La corrélation est mesurée sur les variations bougie à bougie aux heures
+        communes (pas sur les prix : deux prix qui montent paraissent toujours liés).</p>
+      <div className="tb-title">Actifs projetés ({p.projections.length})</div>
+      {p.projections.length === 0 && <p className="muted">Aucun. Choisissez un actif et cliquez sur « Projeter ».</p>}
+      {p.projections.map((x) => {
+        const isOpen = open.has(x.uid)
+        const same = x.symbol === p.symbol
+        const st = p.projStats.find((s) => s.uid === x.uid && s.tf === p.tf)
+        const lag0 = st?.lags.find((l) => l.k === 0)
+        return (
+          <div key={x.uid} className={`tb-acc ${isOpen ? 'open' : ''} ${x.visible && !same ? '' : 'dim'}`}>
+            <div className="tb-item">
+              <button className="grow left" onClick={() => toggle(x.uid)} title={isOpen ? 'Replier' : 'Voir les réglages et la corrélation'}>
+                <span className="chev">{isOpen ? '▾' : '▸'}</span> <span style={{ color: x.color }}>━</span> {x.label}{x.invert ? ' (inversé)' : ''}
+                <span className="muted small">{same ? ' · actif affiché' : st && x.visible ? ` · r = ${f2(st.r)}` : ''}</span>
+              </button>
+              <button title={x.visible ? 'Masquer' : 'Afficher'} onClick={() => upd(x.uid, { visible: !x.visible })}>{x.visible ? '👁' : '🚫'}</button>
+              <button title="Supprimer" onClick={() => p.onProjections(p.projections.filter((y) => y.uid !== x.uid))}>🗑</button>
+            </div>
+            {isOpen && (
+              <div className="tb-card">
+                <div className="tb-params">
+                  <label><span>Affichage</span>
+                    <select value={x.mode} onChange={(e) => upd(x.uid, { mode: e.target.value as ProjectionInstance['mode'] })}>
+                      <option value="line">Courbe (clôtures)</option><option value="candles">Bougies</option>
+                    </select></label>
+                  <label><span>Échelle</span>
+                    <select value={x.scale} onChange={(e) => upd(x.uid, { scale: e.target.value as ProjectionInstance['scale'] })}>
+                      <option value="overlay">Superposée (ajustée à l'écran)</option><option value="left">Axe de gauche</option>
+                    </select></label>
+                  <label><span>Couleur</span><input type="color" value={x.color} onChange={(e) => upd(x.uid, { color: e.target.value })} /></label>
+                  <label className="check"><input type="checkbox" checked={x.invert} onChange={(e) => upd(x.uid, { invert: e.target.checked })} />
+                    <span>Inverser (1 / prix)</span></label>
+                </div>
+                {same ? <p className="muted small">C'est l'actif affiché : changez d'actif sur le graphique pour le comparer.</p>
+                  : !x.visible ? <p className="muted small">Projection masquée.</p>
+                  : !st ? <p className="muted small">Chargement…</p> : (
+                  <>
+                    <div className="tb-title">Corrélation avec {mainName} ({tfLabel})</div>
+                    <table className="tb-table">
+                      <tbody>
+                        <tr><td>Tout l'historique commun ({st.n} variations)</td>
+                          <td className={st.lo > 0 ? 'up' : st.hi < 0 ? 'down' : ''}>r = {f2(st.r)} <span className="muted small">[{f2(st.lo)} ; {f2(st.hi)}]</span></td></tr>
+                        {st.recent && <tr><td>{st.recent.n} dernières bougies</td>
+                          <td className={st.recent.lo > 0 ? 'up' : st.recent.hi < 0 ? 'down' : ''}>r = {f2(st.recent.r)} <span className="muted small">[{f2(st.recent.lo)} ; {f2(st.recent.hi)}]</span></td></tr>}
+                      </tbody>
+                    </table>
+                    <p className="small"><strong>{corrText(st.r, st.lo, st.hi)}</strong>{st.recent ? `, ces derniers temps : ${corrText(st.recent.r, st.recent.lo, st.recent.hi)}` : ''}.</p>
+                    {lag0 && st.n >= 30 && <p className="muted small">{leadText(st, x.label, mainName)}</p>}
+                    <details className="small">
+                      <summary className="muted">Décalages (−5 à +5 bougies)</summary>
+                      <table className="tb-table">
+                        <thead><tr><th>Décalage</th><th>r</th></tr></thead>
+                        <tbody>
+                          {st.lags.map((l) => (
+                            <tr key={l.k}><td>{l.k === 0 ? 'même bougie' : l.k > 0 ? `${x.label} ${l.k} avant` : `${mainName} ${-l.k} avant`}</td><td>{f2(l.r)}</td></tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </details>
+                    <p className="muted small">Entre crochets : marge d'erreur à 95 %. r va de −1 (toujours en sens opposé) à +1 (toujours dans le même
+                      sens). Une corrélation au même instant ne permet pas de prévoir : elle dit que les deux bougent ensemble, pas lequel entraîne l'autre.</p>
                   </>
                 )}
               </div>

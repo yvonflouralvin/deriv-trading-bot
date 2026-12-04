@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimOrder, type SimPosition, type Timeframe } from './api'
 import Chart, { type ChartHandle } from './Chart'
+import type { ProjectionInstance, ProjectionStats } from './projection'
 import type { IndicatorInstance } from './indicators'
 import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { DEFAULT_ZONES, type Zone, type ZoneSettings } from './zones'
@@ -24,6 +25,7 @@ interface Prefs {
   trendBand: boolean
   indicators: IndicatorInstance[]
   signalTools: SignalInstance[]   // outils de signaux (onglet Signaux de la boîte à outils)
+  projections: ProjectionInstance[]   // autres actifs superposés (onglet Projection)
   toolbox: boolean
   toolboxTab: ToolboxTab
   simAccountId: number | null
@@ -35,7 +37,7 @@ type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrad
 
 function loadPrefs(): Prefs {
   const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], magnet: true, showTrades: true, trendBand: true,
-    indicators: [], signalTools: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
+    indicators: [], signalTools: [], projections: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
     measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES }
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS) ?? '{}')
@@ -94,6 +96,7 @@ export default function App() {
   const [zones, setZones] = useState<Zone[]>([])
   const [simSignal, setSimSignal] = useState(0)
   const [toolSignals, setToolSignals] = useState<SignalResult[]>([])
+  const [projStats, setProjStats] = useState<ProjectionStats[]>([])
   const chartHandle = useRef<ChartHandle | null>(null)
   const [acctFees, setAcctFees] = useState<{ id: number; fees: FeeModel } | null>(null)
   const fees = acctFees && acctFees.id === prefs.simAccountId ? acctFees.fees : null
@@ -111,11 +114,11 @@ export default function App() {
   // outil de dessin et trades affichés : partagés (la boîte à outils et le graphique peuvent être séparés)
   const setTool = (k: DrawingKind | null) => { setToolState(k); post({ type: 'tool', kind: k }) }
   const setOverlay = (o: Overlay | null) => { setOverlayState(o); post({ type: 'overlay', overlay: o }) }
-  const latest = useRef({ drawings, zones, toolSignals, price, selected, live, simPositions, simOrders, tool, overlay })
-  useEffect(() => { latest.current = { drawings, zones, toolSignals, price, selected, live, simPositions, simOrders, tool, overlay } })
+  const latest = useRef({ drawings, zones, toolSignals, projStats, price, selected, live, simPositions, simOrders, tool, overlay })
+  useEffect(() => { latest.current = { drawings, zones, toolSignals, projStats, price, selected, live, simPositions, simOrders, tool, overlay } })
   const chartState = () => {
     const L = latest.current
-    return { type: 'chart' as const, drawings: plain([...L.drawings]) as unknown[], zones: L.zones, toolSignals: L.toolSignals, price: L.price, selected: [...L.selected], live: L.live }
+    return { type: 'chart' as const, drawings: plain([...L.drawings]) as unknown[], zones: L.zones, toolSignals: L.toolSignals, projStats: L.projStats, price: L.price, selected: [...L.selected], live: L.live }
   }
   useEffect(() => listen((m) => {
     const L = latest.current
@@ -126,7 +129,7 @@ export default function App() {
       if (view !== 'graphique') post({ type: 'sim', positions: L.simPositions, orders: L.simOrders })
       post({ type: 'tool', kind: L.tool }); post({ type: 'overlay', overlay: L.overlay })
     } else if (m.type === 'chart' && !hasChart) {
-      setDrawings(m.drawings as Drawing[]); setZones(m.zones); setToolSignals(m.toolSignals); setPrice(m.price); setSelected(m.selected); setLive(m.live)
+      setDrawings(m.drawings as Drawing[]); setZones(m.zones); setToolSignals(m.toolSignals); setProjStats(m.projStats ?? []); setPrice(m.price); setSelected(m.selected); setLive(m.live)
     } else if (m.type === 'sim' && view === 'graphique') {
       setSimPositions(m.positions); setSimOrders(m.orders)
     } else if (m.type === 'simSignal' && view === 'outils') setSimSignal((n) => n + 1)
@@ -138,7 +141,7 @@ export default function App() {
   }), []) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { post({ type: 'hello' }) }, [])
   // l'onglet du graphique publie ce que la boîte à outils affiche
-  useEffect(() => { if (view === 'graphique') post(chartState()) }, [drawings, zones, toolSignals, price, selected, live]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (view === 'graphique') post(chartState()) }, [drawings, zones, toolSignals, projStats, price, selected, live]) // eslint-disable-line react-hooks/exhaustive-deps
   // l'onglet des outils publie les positions simulées à dessiner sur le graphique
   useEffect(() => { if (view === 'outils') post({ type: 'sim', positions: simPositions, orders: simOrders }) }, [simPositions, simOrders, view])
   // dans l'onglet des outils, les commandes sur les objets sont envoyées à l'onglet du graphique
@@ -236,6 +239,7 @@ export default function App() {
       measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
       fees={fees}
       signalTools={prefs.signalTools} onSignalTools={(signalTools) => update({ signalTools })} toolSignals={toolSignals}
+      projections={prefs.projections} onProjections={(projections) => update({ projections })} projStats={projStats}
       zoneSettings={prefs.zones} onZoneSettings={(z) => update({ zones: z })} zones={zones}
       panels={panels}
       onClose={view === 'outils' ? undefined : () => update({ toolbox: false })}
@@ -296,6 +300,8 @@ export default function App() {
           hiddenSignals={prefs.hiddenSignals}
           signalTools={prefs.signalTools}
           onToolSignals={setToolSignals}
+          projections={prefs.projections}
+          onProjectionStats={setProjStats}
           clearToken={clearToken}
           overlay={overlay}
           showTrades={prefs.showTrades}
