@@ -585,7 +585,7 @@ export default function Chart(p: Props) {
       for (const x of r.list) {
         const up = x.side === 'up'
         m.push({ time: t(x.time), position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown',
-                 color: up ? d.color.up : d.color.down, text: d.short })
+                 color: up ? d.color.up : d.color.down, text: x.label ?? d.short })
         if (x.exit) {
           m.push({ time: t(x.exit.time), position: up ? 'aboveBar' : 'belowBar', shape: 'circle',
                    color: x.exit.pips > 0 ? '#26a69a' : '#ef5350', text: `${x.exit.pips > 0 ? '+' : ''}${x.exit.pips.toFixed(0)}` })
