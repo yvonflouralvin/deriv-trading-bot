@@ -10,6 +10,8 @@ Service 1 — Collecteur de ticks.
   Monitor par l'API)
 - rafraîchit le catalogue des actifs Deriv, écrit un battement de cœur,
   se reconnecte tout seul
+- calcule les actifs dérivés (DXY, voir derived.py) à partir des ticks de leurs
+  composantes, suivies automatiquement même hors de la watchlist
 """
 
 import asyncio
@@ -24,6 +26,7 @@ from pathlib import Path
 import asyncpg
 
 from deriv import DerivClient, DerivError
+import derived
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
@@ -113,6 +116,7 @@ class Collector:
         self.deep_tried: set = set()                 # (actif, tf, jours) : historique ancien déjà tenté
         self.failed: dict[str, tuple[float, str]] = {}  # actif -> (réessai, raison)
         self.wake = asyncio.Event()
+        self.derived_on: dict[str, int] = {}         # actif calculé actif -> profondeur d'historique
         self.stats = {"ticks": 0, "started": time.time()}
         self.catalog_at = 0.0
 
@@ -141,7 +145,8 @@ class Collector:
                 except asyncio.TimeoutError:
                     break
             ticks, candles, notes = [], {}, []
-            for sym, epoch, q in batch:
+            der: dict[tuple[str, int], float] = {}   # (actif calculé, seconde) -> dernière valeur
+            for sym, epoch, q in self._with_derived(batch, der):
                 ticks.append((sym, utc(epoch), q))
                 changed = self.book.update(sym, epoch, q)
                 for tf, c in changed.items():
@@ -157,6 +162,21 @@ class Collector:
                 self.stats["ticks"] += len(ticks)
             except Exception:  # noqa: BLE001
                 log.exception("Écriture en base échouée (%d ticks)", len(ticks))
+
+    def _with_derived(self, batch, der):
+        """Ticks du lot, suivis des ticks des actifs calculés (une valeur par seconde : la dernière)."""
+        for sym, epoch, q in batch:
+            yield sym, epoch, q
+            for dsym in self.derived_on:
+                if sym in derived.DERIVED[dsym]["weights"]:
+                    quotes = dict(self.book.last)
+                    quotes[sym] = q
+                    v = derived.value(dsym, quotes)
+                    if v is not None:
+                        der.pop((dsym, epoch), None)
+                        der[(dsym, epoch)] = v
+        for (dsym, epoch), v in sorted(der.items(), key=lambda x: x[0][1]):
+            yield dsym, epoch, v
 
     # ---- catalogue -------------------------------------------------------- #
     async def refresh_catalog(self):
@@ -189,6 +209,7 @@ class Collector:
                   market_display=EXCLUDED.market_display,
                   submarket_display=EXCLUDED.submarket_display, pip=EXCLUDED.pip,
                   exchange_open=EXCLUDED.exchange_open, updated_at=now()""", rows)
+            await register_derived(con)
         self.catalog_at = time.time()
         log.info("Catalogue : %d actifs", len(rows))
 
@@ -229,9 +250,58 @@ class Collector:
                     "ORDER BY ts DESC LIMIT 1", symbol, tf)
                 last_q = await con.fetchval("SELECT quote FROM ticks WHERE symbol=$1 ORDER BY ts DESC LIMIT 1", symbol)
             if row:
+                # dernier prix : dernier tick enregistré, sinon dernière clôture (utile aux actifs calculés)
                 self.book.seed(symbol, tf, [row["ts"], row["open"], row["high"], row["low"], row["close"],
-                                            row["volume"] or 0], last_q)
+                                            row["volume"] or 0], last_q if last_q is not None else row["close"])
             log.info("Historique %s %ss : %d bougies", symbol, tf, got)
+
+    async def backfill_derived(self, symbol: str, days: int):
+        """Historique d'un actif calculé à partir des bougies déjà en base de ses composantes."""
+        now = int(time.time())
+        comps = derived.components(symbol)
+        async with self.pool.acquire() as con:
+            last = {r["tf"]: r["t"] for r in await con.fetch(
+                "SELECT tf, extract(epoch FROM max(ts))::bigint AS t FROM candles WHERE symbol=$1 GROUP BY tf", symbol)}
+
+            async def series(tf: int, start: int) -> dict[str, list[tuple]]:
+                rows = await con.fetch(
+                    "SELECT symbol, extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles "
+                    "WHERE symbol = ANY($1) AND tf = $2 AND ts >= to_timestamp($3) "
+                    "AND (extract(epoch FROM ts)::bigint % tf) = 0 ORDER BY ts", comps, tf, start)
+                out: dict[str, list[tuple]] = {}
+                for r in rows:
+                    out.setdefault(r["symbol"], []).append((r["t"], r["open"], r["high"], r["low"], r["close"]))
+                return out
+
+            total = 0
+            # UT 1 min : depuis les bougies 1 min des composantes
+            if 60 in TIMEFRAMES:
+                start = last.get(60) or now - min(days, SHORT_TF_MAX_DAYS) * 86400
+                bars = derived.build(symbol, await series(60, start - 600))
+                rows = [(symbol, 60, utc(t), o, h, lo, c, None) for t, o, h, lo, c in bars if t >= start]
+                await upsert_candles(con, rows)
+                total += len(rows)
+            # UT >= 5 min : depuis les bougies 5 min, regroupées ; on repart du début de la plus grande UT incomplète
+            big = [tf for tf in TIMEFRAMES if tf >= 300]
+            if big:
+                starts = [last[tf] - last[tf] % tf if tf in last else now - days * 86400 for tf in big]
+                start = min(starts)
+                start -= start % 86400 if 86400 in big else 0
+                base = derived.build(symbol, await series(300, start - 1800))
+                for tf in big:
+                    bars = derived.aggregate(base, tf)
+                    rows = [(symbol, tf, utc(t), o, h, lo, c, None) for t, o, h, lo, c in bars if t >= start]
+                    await upsert_candles(con, rows)
+                    total += len(rows)
+            for tf in TIMEFRAMES:
+                await fill_volumes(con, symbol, tf, since=now - now % tf)
+                row = await con.fetchrow(
+                    "SELECT extract(epoch FROM ts)::bigint AS ts, open, high, low, close, volume FROM candles "
+                    "WHERE symbol=$1 AND tf=$2 ORDER BY ts DESC LIMIT 1", symbol, tf)
+                if row:
+                    self.book.seed(symbol, tf, [row["ts"], row["open"], row["high"], row["low"], row["close"],
+                                                row["volume"] or 0])
+        log.info("Historique calculé %s : %d bougies", symbol, total)
 
     async def fetch_candles(self, symbol, tf, start, end) -> int:
         total, cursor = 0, end
@@ -264,7 +334,17 @@ class Collector:
     async def sync_watchlist(self):
         async with self.pool.acquire() as con:
             rows = await con.fetch("SELECT symbol, backfill_days FROM watchlist WHERE enabled")
-        desired = {r["symbol"]: r["backfill_days"] for r in rows}
+        wanted = {r["symbol"]: r["backfill_days"] for r in rows}
+        # actifs calculés : on suit leurs composantes (même hors watchlist), pas l'actif lui-même chez Deriv
+        der = {s: d for s, d in wanted.items() if s in derived.DERIVED}
+        desired = {s: d for s, d in wanted.items() if s not in derived.DERIVED}
+        for dsym, days in der.items():
+            for c in derived.components(dsym):
+                desired[c] = max(desired.get(c, 0), days)
+        for dsym in list(self.derived_on):
+            if dsym not in der:
+                del self.derived_on[dsym]
+                log.info("Arrêt du calcul : %s", dsym)
 
         for sym in list(self.subs):
             if sym not in desired:
@@ -302,12 +382,27 @@ class Collector:
                 self.failed[sym] = (time.time() + RETRY_FAILED_S, str(e))
                 log.warning("Actif %s indisponible (%s), nouvel essai dans %ds", sym, e, RETRY_FAILED_S)
 
+        for dsym, days in der.items():
+            if dsym in self.derived_on and days <= self.derived_on[dsym]:
+                continue
+            missing = [c for c in derived.components(dsym) if c not in self.subs]
+            if missing:
+                log.warning("Calcul de %s en attente : composantes non suivies %s", dsym, ", ".join(missing))
+                continue
+            try:
+                await self.backfill_derived(dsym, days)
+                self.derived_on[dsym] = days
+                log.info("Calcul en direct : %s", dsym)
+            except Exception:  # noqa: BLE001
+                log.exception("Historique calculé %s échoué", dsym)
+
     async def heartbeat(self):
         await asyncio.sleep(5)  # laisser la 1re connexion s'établir
         while True:
             info = {
                 "connected": bool(self.client and not self.client.closed.is_set()),
                 "symbols": sorted(self.subs),
+                "derived": sorted(self.derived_on),
                 "failed": {k: v[1] for k, v in self.failed.items()},
                 "ticks_written": self.stats["ticks"],
                 "uptime_s": int(time.time() - self.stats["started"]),
@@ -355,6 +450,17 @@ async def upsert_candles(con, rows):
             ON CONFLICT (symbol, tf, ts) DO UPDATE SET
               open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close,
               volume=COALESCE(EXCLUDED.volume, candles.volume)""", rows)
+
+
+async def register_derived(con):
+    """Actifs calculés dans le catalogue, pour qu'on puisse les chercher et les ajouter depuis le Monitor."""
+    await con.executemany("""
+        INSERT INTO symbols(symbol, display_name, market, market_display, submarket_display, pip, exchange_open, updated_at)
+        VALUES($1,$2,$3,$4,$5,$6,true, now())
+        ON CONFLICT (symbol) DO UPDATE SET display_name=EXCLUDED.display_name, market=EXCLUDED.market,
+          market_display=EXCLUDED.market_display, submarket_display=EXCLUDED.submarket_display, pip=EXCLUDED.pip,
+          updated_at=now()""",
+        [(s, d["name"], d["market"], d["market_display"], d["submarket_display"], d["pip"]) for s, d in derived.DERIVED.items()])
 
 
 async def fill_volumes(con, symbol: str, tf: int, since: int | None = None) -> str:
@@ -441,6 +547,8 @@ async def main():
     pool = await connect_db()
     await apply_schema(pool)
     await seed_watchlist(pool)
+    async with pool.acquire() as con:
+        await register_derived(con)
     col = Collector(pool)
 
     listener = await asyncpg.connect(DATABASE_URL)
