@@ -219,6 +219,31 @@ export const INDICATORS: IndicatorDef[] = [
     },
   },
   {
+    id: 'volume', name: 'Volume (ticks)', short: 'Vol', placement: 'pane',
+    description: 'Volume en ticks : nombre de changements de prix pendant la bougie (Deriv ne donne pas de volume réel). '
+      + 'Mesure l’activité du marché. Connu seulement depuis le début de l’enregistrement des ticks.',
+    params: [{ key: 'n', label: 'Moyenne (0 = aucune)', default: 20, min: 0, max: 500 }],
+    colors: ['#ffb74d'],
+    compute: (b, p, c) => {
+      const known = b.map((x) => (x.volume == null ? null : x.volume))
+      const h = line('Volume', '#26a69a', b, known)
+      h.kind = 'histogram'
+      const dir = new Map(b.map((x) => [x.time, x.close >= x.open]))
+      h.data = h.data.map((d) => ({ ...d, color: dir.get(d.time) ? '#26a69a88' : '#ef535088' }))
+      const lines = [h]
+      if (p.n > 0) {
+        // moyenne seulement sur des fenêtres entièrement connues
+        const m = known.map((_, i) => {
+          if (i < p.n - 1) return null
+          const w = known.slice(i - p.n + 1, i + 1)
+          return w.some((x) => x == null) ? null : (w as number[]).reduce((a, x) => a + x, 0) / p.n
+        })
+        lines.push(line(`Moyenne ${p.n}`, c[0], b, m))
+      }
+      return { lines }
+    },
+  },
+  {
     id: 'atr', name: 'ATR', short: 'ATR', placement: 'pane',
     description: 'Amplitude moyenne des bougies : mesure de la volatilité (utile pour placer les stops).',
     params: [{ key: 'n', label: 'Période', default: 14, min: 1, max: 200 }],

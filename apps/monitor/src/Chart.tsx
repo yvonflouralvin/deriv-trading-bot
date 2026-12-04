@@ -162,7 +162,9 @@ export default function Chart(p: Props) {
 
     c.subscribeCrosshairMove((param) => {
       const d = param.seriesData.get(s) as Candle | undefined
-      setLegend(d ?? bars.current[bars.current.length - 1] ?? null)
+      // la bougie d'origine (avec son volume) : même indice que dans la série
+      const full = d && param.logical != null ? bars.current[Math.round(param.logical)] : undefined
+      setLegend((full && full.open === d?.open ? full : d) ?? bars.current[bars.current.length - 1] ?? null)
     })
 
     // Charger plus d'historique quand on fait défiler vers la gauche
@@ -629,6 +631,7 @@ export default function Chart(p: Props) {
         {legend && (
           <span className={up ? 'up' : 'down'}>
             {' '}O {fmt(legend.open)} H {fmt(legend.high)} L {fmt(legend.low)} C {fmt(legend.close)}
+            {legend.volume != null ? <span className="muted"> V {legend.volume}</span> : null}
           </span>
         )}
         <span className="muted"> · {count} bougies</span>
