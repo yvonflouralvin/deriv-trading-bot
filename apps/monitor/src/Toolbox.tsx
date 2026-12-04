@@ -245,7 +245,7 @@ function SignalsTab(p: Props) {
         const here = shownOnTf(s.tfs, p.tf)
         const r = p.toolSignals.find((x) => x.uid === s.uid && x.tf === p.tf)
         const q = { ...Object.fromEntries(d.params.map((x) => [x.key, x.default])), ...s.params }
-        const exits = q.tp > 0 || q.sl > 0
+        const exits = q.tp > 0 || q.sl > 0 || Boolean(q.figTp) || Boolean(q.figSl)
         return (
           <div key={s.uid} className={`tb-acc ${isOpen ? 'open' : ''} ${s.visible && here ? '' : 'dim'}`}>
             <div className="tb-item">
@@ -299,8 +299,7 @@ function SignalsTab(p: Props) {
                         </tbody>
                       </table>
                     ) : <p className="muted small">{r.stats.signals} signaux. Pas d'objectif ni de stop : aucune sortie simulée.</p>}
-                    <p className="muted small">Indicatif : quelques centaines de bougies ne suffisent pas à juger une règle. Sur un an (3 paires forex),
-                      cette règle n'a pas fait mieux que des entrées au hasard.</p>
+                    <p className="muted small">Indicatif : quelques centaines de bougies ne suffisent pas à juger une règle. {d.note}</p>
                     {r.list.length > 0 && (
                       <table className="tb-table">
                         <thead><tr><th>Bougie</th><th>Sens</th><th>Entrée</th><th>Sortie</th></tr></thead>
@@ -308,7 +307,7 @@ function SignalsTab(p: Props) {
                           {r.list.slice(-12).reverse().map((x) => (
                             <tr key={x.time} title={x.detail}>
                               <td>{fmtDate(x.time)}</td>
-                              <td className={x.side === 'up' ? 'up' : 'down'}>{x.side === 'up' ? '▲ achat' : '▼ vente'}</td>
+                              <td className={x.side === 'up' ? 'up' : 'down'}>{x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted small"> · {x.label}</span> : null}</td>
                               <td>{fmtPx(x.price)}</td>
                               <td className={x.exit ? (x.exit.pips > 0 ? 'up' : 'down') : 'muted'}>
                                 {x.exit ? `${x.exit.kind === 'tp' ? 'objectif' : 'stop'} ${sgn(x.exit.pips, 0)} pips` : x.open ? 'en cours' : '—'}</td>

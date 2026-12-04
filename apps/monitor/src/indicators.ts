@@ -130,6 +130,11 @@ export function bollingerSeries(cl: number[], n: number, k: number): { up: Num[]
   }
 }
 
+/** ATR de Wilder (même calcul que l'indicateur ATR affiché). */
+export function atrSeries(b: Candle[], n = 14): Num[] {
+  return wilder(trueRange(b), n)
+}
+
 function line(name: string, color: string, bars: Candle[], vals: Num[]): IndicatorLine {
   return { name, color, kind: 'line', data: vals.flatMap((v, i) => (v == null || !Number.isFinite(v) ? [] : [{ time: bars[i].time, value: v }])) }
 }
