@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS candles (
     close  double precision NOT NULL,
     PRIMARY KEY (symbol, tf, ts)
 );
+-- Volume en ticks : nombre de changements de prix pendant la bougie (Deriv ne fournit pas de volume réel).
+-- NULL = inconnu (bougies chargées depuis l'historique Deriv, antérieures à l'enregistrement des ticks).
+ALTER TABLE candles ADD COLUMN IF NOT EXISTS volume integer;
 
 -- Dessins du Monitor (export JSON de lightweight-charts-drawing), par actif
 CREATE TABLE IF NOT EXISTS drawings (

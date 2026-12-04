@@ -63,23 +63,34 @@ async def apply_schema(pool: asyncpg.Pool):
 # Bougies en mémoire
 # --------------------------------------------------------------------------- #
 class CandleBook:
-    """Bougie en cours pour chaque (actif, unité de temps)."""
+    """Bougie en cours pour chaque (actif, unité de temps), avec son volume en ticks.
+
+    Volume en ticks = nombre de ticks dont le prix diffère du tick précédent (Deriv envoie environ un tick par
+    seconde même quand le prix ne bouge pas : compter les ticks bruts ne mesurerait rien).
+    """
 
     def __init__(self):
-        self.cur: dict[tuple[str, int], list] = {}   # -> [ts, o, h, l, c]
+        self.cur: dict[tuple[str, int], list] = {}   # -> [ts, o, h, l, c, volume]
+        self.last: dict[str, float] = {}             # dernier prix reçu par actif
 
-    def seed(self, symbol: str, tf: int, c: list):
+    def seed(self, symbol: str, tf: int, c: list, last_quote: float | None = None):
         self.cur[(symbol, tf)] = list(c)
+        if last_quote is not None:
+            self.last[symbol] = last_quote
 
     def update(self, symbol: str, epoch: int, q: float) -> dict[int, list]:
+        prev = self.last.get(symbol)
+        moved = 1 if prev is None or q != prev else 0
+        self.last[symbol] = q
         changed = {}
         for tf in TIMEFRAMES:
             bucket = epoch - epoch % tf
             c = self.cur.get((symbol, tf))
             if c is None or bucket > c[0]:
-                c = [bucket, q, q, q, q]
+                c = [bucket, q, q, q, q, moved]
             elif bucket == c[0]:
                 c[2], c[3], c[4] = max(c[2], q), min(c[3], q), q
+                c[5] = (c[5] or 0) + moved
             else:
                 continue  # tick en retard sur une bougie déjà close : ignoré
             self.cur[(symbol, tf)] = c
@@ -134,7 +145,7 @@ class Collector:
                 ticks.append((sym, utc(epoch), q))
                 changed = self.book.update(sym, epoch, q)
                 for tf, c in changed.items():
-                    candles[(sym, tf, c[0])] = (sym, tf, utc(c[0]), c[1], c[2], c[3], c[4])
+                    candles[(sym, tf, c[0])] = (sym, tf, utc(c[0]), c[1], c[2], c[3], c[4], c[5])
                 notes.append(json.dumps({"s": sym, "e": epoch, "q": q,
                                          "c": {str(tf): c for tf, c in changed.items()}}))
             try:
@@ -210,12 +221,16 @@ class Collector:
             else:
                 got += await self.fetch_candles(symbol, tf, wanted, now)
             async with self.pool.acquire() as con:
+                # volume exact de la bougie en cours après un redémarrage (les bougies plus anciennes : fill_all_volumes)
+                await fill_volumes(con, symbol, tf, since=now - now % tf)
                 row = await con.fetchrow(
-                    "SELECT extract(epoch FROM ts)::bigint AS ts, open, high, low, close FROM candles "
+                    "SELECT extract(epoch FROM ts)::bigint AS ts, open, high, low, close, volume FROM candles "
                     "WHERE symbol=$1 AND tf=$2 AND (extract(epoch FROM ts)::bigint % tf) = 0 "
                     "ORDER BY ts DESC LIMIT 1", symbol, tf)
+                last_q = await con.fetchval("SELECT quote FROM ticks WHERE symbol=$1 ORDER BY ts DESC LIMIT 1", symbol)
             if row:
-                self.book.seed(symbol, tf, [row["ts"], row["open"], row["high"], row["low"], row["close"]])
+                self.book.seed(symbol, tf, [row["ts"], row["open"], row["high"], row["low"], row["close"],
+                                            row["volume"] or 0], last_q)
             log.info("Historique %s %ss : %d bougies", symbol, tf, got)
 
     async def fetch_candles(self, symbol, tf, start, end) -> int:
@@ -234,7 +249,7 @@ class Collector:
             if len(aligned) < len(cs):
                 log.debug("%s %ss : %d bougie(s) non alignée(s) ignorée(s)", symbol, tf, len(cs) - len(aligned))
             rows = [(symbol, tf, utc(c["epoch"]), float(c["open"]), float(c["high"]),
-                     float(c["low"]), float(c["close"]))
+                     float(c["low"]), float(c["close"]), None)
                     for c in aligned if None not in (c.get("open"), c.get("high"), c.get("low"), c.get("close"))]
             async with self.pool.acquire() as con:
                 await upsert_candles(con, rows)
@@ -333,11 +348,66 @@ class Collector:
 
 
 async def upsert_candles(con, rows):
+    """rows : (symbol, tf, ts, o, h, l, c, volume) ; volume None (historique Deriv) ne remplace pas un volume connu."""
     if rows:
         await con.executemany("""
-            INSERT INTO candles(symbol, tf, ts, open, high, low, close) VALUES($1,$2,$3,$4,$5,$6,$7)
+            INSERT INTO candles(symbol, tf, ts, open, high, low, close, volume) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
             ON CONFLICT (symbol, tf, ts) DO UPDATE SET
-              open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close""", rows)
+              open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close,
+              volume=COALESCE(EXCLUDED.volume, candles.volume)""", rows)
+
+
+async def fill_volumes(con, symbol: str, tf: int, since: int | None = None) -> str:
+    """Volume en ticks recalculé depuis les ticks enregistrés (gardés 30 jours).
+
+    `since` (epoch) : ne recalcule que les bougies à partir de cette date (rapide) ; None = toute la période des
+    ticks (lent : quelques secondes par actif et unité de temps). Seules les bougies entièrement couvertes par les
+    ticks sont touchées : la première, partielle, reste à NULL (inconnu).
+    """
+    return await con.execute("""
+        WITH bounds AS (
+            SELECT extract(epoch FROM min(ts))::bigint AS first FROM ticks WHERE symbol = $1
+        ), t AS (
+            SELECT extract(epoch FROM ts)::bigint AS e, quote, lag(quote) OVER (ORDER BY ts) AS prev
+            FROM ticks
+            -- 10 min de marge avant `since` pour connaître le prix précédent
+            WHERE symbol = $1 AND ($3::bigint IS NULL OR ts >= to_timestamp($3 - $3 % $2 - 600))
+        ), v AS (
+            SELECT e - e % $2 AS b, count(*) FILTER (WHERE prev IS NULL OR quote <> prev)::int AS n
+            FROM t GROUP BY 1
+        )
+        UPDATE candles c SET volume = v.n
+        FROM v, bounds
+        WHERE c.symbol = $1 AND c.tf = $2 AND c.ts = to_timestamp(v.b)
+          AND v.b >= bounds.first - bounds.first % $2 + $2          -- bougie entièrement couverte par les ticks
+          AND ($3::bigint IS NULL OR v.b >= $3 - $3 % $2)
+          AND c.volume IS DISTINCT FROM v.n""", symbol, tf, since)
+
+
+async def fill_all_volumes(pool):
+    """Tâche de fond au démarrage : volume des bougies passées qui n'en ont pas encore (ticks des 30 derniers jours).
+
+    Ne bloque pas la collecte en direct ; ne travaille que là où il manque des volumes.
+    """
+    await asyncio.sleep(30)                                  # laisser démarrer la collecte d'abord
+    try:
+        async with pool.acquire() as con:
+            todo = await con.fetch("""
+                WITH f AS (SELECT symbol, min(ts) AS first FROM ticks GROUP BY 1)
+                SELECT DISTINCT c.symbol, c.tf FROM candles c JOIN f USING (symbol)
+                WHERE c.volume IS NULL AND c.ts >= f.first + make_interval(secs => c.tf)
+                  AND c.ts < now() - make_interval(secs => c.tf)
+                ORDER BY 1, 2""")
+        for r in todo:
+            async with pool.acquire() as con:
+                t0 = time.monotonic()
+                res = await fill_volumes(con, r["symbol"], r["tf"])
+            log.info("Volume en ticks %s %ss : %s bougie(s) complétée(s) en %.0f s",
+                     r["symbol"], r["tf"], res.split()[-1], time.monotonic() - t0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("Calcul du volume en ticks des bougies passées échoué")
 
 
 async def seed_watchlist(pool):
@@ -376,7 +446,8 @@ async def main():
     listener = await asyncpg.connect(DATABASE_URL)
     await listener.add_listener("watchlist", lambda *_: col.wake.set())
 
-    background = [asyncio.create_task(col.writer()), asyncio.create_task(col.heartbeat())]
+    background = [asyncio.create_task(col.writer()), asyncio.create_task(col.heartbeat()),
+                  asyncio.create_task(fill_all_volumes(pool))]
 
     async def run_sessions():
         delay = 5

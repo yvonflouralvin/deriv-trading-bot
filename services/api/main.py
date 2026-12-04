@@ -84,7 +84,8 @@ class Hub:
             c = m["c"].get(str(sub.get("tf")))
             if c:
                 msgs.append({"type": "candle", "symbol": m["s"], "tf": sub["tf"],
-                             "candle": {"time": c[0], "open": c[1], "high": c[2], "low": c[3], "close": c[4]}})
+                             "candle": {"time": c[0], "open": c[1], "high": c[2], "low": c[3], "close": c[4],
+                                        "volume": c[5] if len(c) > 5 else None}})
             for msg in msgs:
                 asyncio.create_task(self._send(ws, msg))
 
@@ -254,7 +255,7 @@ async def candles(symbol: str, tf: int = 60, limit: int = Query(1000, ge=1, le=5
                   before: int | None = None):
     async with pool.acquire() as con:
         rows = await con.fetch("""
-            SELECT extract(epoch FROM ts)::bigint AS time, open, high, low, close FROM candles
+            SELECT extract(epoch FROM ts)::bigint AS time, open, high, low, close, volume FROM candles
             WHERE symbol = $1 AND tf = $2 AND ($3::bigint IS NULL OR ts < to_timestamp($3))
               AND (extract(epoch FROM ts)::bigint % tf) = 0   -- bougies alignées uniquement
             ORDER BY ts DESC LIMIT $4""", symbol, tf, before, limit)
