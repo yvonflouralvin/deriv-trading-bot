@@ -23,10 +23,11 @@ export interface AiParams {
   mem: number        // exemples d'apprentissage max (les plus récents ; 0 = tous)
   epochs: number     // passes d'apprentissage
   seuil: number      // seuil « confiant » en % (ex. 60 → > 60 % ou < 40 %)
+  balance: number    // 1 = hausses et baisses pèsent autant à l'apprentissage (neutralise la tendance de fond)
   l2?: number        // régularisation (interne)
 }
 
-export const AI_DEFAULTS: AiParams = { h: 6, n: 10, model: 1, train: 300, retrain: 50, ens: 3, mem: 2000, epochs: 10, seuil: 60 }
+export const AI_DEFAULTS: AiParams = { h: 6, n: 10, model: 1, train: 300, retrain: 50, ens: 3, mem: 2000, epochs: 10, seuil: 60, balance: 1 }
 
 export interface AiStats {
   known: number          // prédictions dont le résultat est connu
@@ -34,6 +35,8 @@ export interface AiStats {
   confKnown: number      // idem, seulement quand la proba dépasse le seuil
   confHits: number
   upRate: number         // part des hausses dans ces mêmes cas (référence « toujours hausse »)
+  upHits: number         // hausses réelles annoncées comme hausses (sur upRate × known)
+  dnHits: number         // baisses réelles annoncées comme baisses
 }
 
 export interface AiResult { prob: (number | null)[]; stats: AiStats; models: number }
@@ -126,8 +129,11 @@ function standardize(net: Net, f: number[]): Float64Array {
 
 /** Apprentissage : Adam, mini-lots de 32, pénalité L2 ; graine fixe → résultat reproductible.
  *  `init` : poursuivre l'apprentissage d'un réseau existant (réapprentissage rapide, mêmes normalisations). */
-export function trainNet(X: number[][], y: number[], hidden: number[], epochs: number, seed: number, init?: Net, l2 = 1e-2): Net {
+export function trainNet(X: number[][], y: number[], hidden: number[], epochs: number, seed: number, init?: Net, l2 = 1e-2, balance = false): Net {
   const d = X[0].length, rand = rng(seed)
+  // pondération : avec `balance`, hausses et baisses comptent autant (le réseau n'apprend pas la tendance de fond)
+  const pUp = Math.min(0.95, Math.max(0.05, y.reduce((a, v) => a + v, 0) / y.length))
+  const wt = balance ? [0.5 / (1 - pUp), 0.5 / pUp] : [1, 1]
   let net: Net
   if (init) {
     net = { W: init.W.map((w) => w.slice()), B: init.B.map((w) => w.slice()), sizes: init.sizes, mu: init.mu, sd: init.sd }
@@ -172,7 +178,7 @@ export function trainNet(X: number[][], y: number[], hidden: number[], epochs: n
           }
         }
         // rétropropagation
-        dl[L][0] = sigmoid(acts[L][0]) - y[n]
+        dl[L][0] = (sigmoid(acts[L][0]) - y[n]) * wt[y[n]]
         for (let l = L - 1; l >= 0; l--) {
           const nin = sizes[l], nout = sizes[l + 1], W = net.W[l], gW = G[l], gB = G[L + l], a = acts[l], dOut = dl[l + 1], dIn = dl[l]
           if (l > 0) dIn.fill(0)
@@ -220,10 +226,10 @@ export function walkForward(b: AiBar[], q: Partial<AiParams>): AiResult {
   for (const x of b) cs.push(cs[cs.length - 1] + x.close)
   const F = b.map((_, i) => features(b, i, N, A, Rs, cs))
   const prob: (number | null)[] = new Array(b.length).fill(null)
-  const stats: AiStats = { known: 0, hits: 0, confKnown: 0, confHits: 0, upRate: 0 }
+  const stats: AiStats = { known: 0, hits: 0, confKnown: 0, confHits: 0, upRate: 0, upHits: 0, dnHits: 0 }
   const label = (j: number) => (b[j + h].close > b[j].close ? 1 : 0)
   const valid = (j: number) => F[j] != null && b[j + h].close !== b[j].close
-  const pk = JSON.stringify([h, N, hidden, p.mem, p.epochs, p.ens, p.l2, b[0]?.time, b[0]?.close])
+  const pk = JSON.stringify([h, N, hidden, p.mem, p.epochs, p.ens, p.l2, p.balance, b[0]?.time, b[0]?.close])
   // premier point de réapprentissage : dès que `train` exemples ont un résultat connu
   let first = -1, cnt = 0
   for (let k = 0; k < b.length; k++) {
@@ -244,7 +250,7 @@ export function walkForward(b: AiBar[], q: Partial<AiParams>): AiResult {
         // premier modèle : apprentissage complet ; ensuite on PART du modèle précédent (appris avant k, donc causal)
         // et on fait quelques passes sur les exemples à jour : bien plus rapide que de tout recommencer
         nets = Array.from({ length: Math.max(1, Math.round(p.ens)) }, (_, s) =>
-          trainNet(X.slice(lo), y.slice(lo), hidden, prevNets ? Math.max(2, Math.round(E / 5)) : E, 1 + s * 7919 + k, prevNets?.[s], p.l2 ?? L2[hidden.length]))
+          trainNet(X.slice(lo), y.slice(lo), hidden, prevNets ? Math.max(2, Math.round(E / 5)) : E, 1 + s * 7919 + k, prevNets?.[s], p.l2 ?? L2[hidden.length], p.balance >= 1))
         if (netCache.size > 400) netCache.clear()
         netCache.set(key, nets)
       }
@@ -258,7 +264,7 @@ export function walkForward(b: AiBar[], q: Partial<AiParams>): AiResult {
         if (i + h < b.length && b[i + h].close !== b[i].close) {
           const up = b[i + h].close > b[i].close
           stats.known++; ups += up ? 1 : 0
-          if ((v > 0.5) === up) stats.hits++
+          if ((v > 0.5) === up) { stats.hits++; if (up) stats.upHits++; else stats.dnHits++ }
           if (Math.abs(v - 0.5) * 100 >= p.seuil - 50) { stats.confKnown++; if ((v > 0.5) === up) stats.confHits++ }
         }
       }
