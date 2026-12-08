@@ -20,7 +20,7 @@ import {
 } from 'lightweight-charts'
 import { DrawingManager, buildNewDrawing, type Drawing, type DrawingKind } from 'lightweight-charts-drawing'
 import {
-  api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimOrder, type SimPosition, type Timeframe, type Trade, type TrendSeries,
+  api, LiveFeed, type BacktestTrade, type Candle, type LiveMessage, type SimOrder, type SimPosition, type Timeframe, type Trade, type TrendSeries, type NewsEvent,
 } from './api'
 import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
@@ -57,6 +57,7 @@ interface Props {
   trendTfs: Timeframe[]
   indicators: IndicatorInstance[]
   simPositions: SimPosition[]
+  news: NewsEvent[]                 // annonces économiques à marquer (déjà filtrées par devise / impact)
   simOrders: SimOrder[]
   zones: ZoneSettings
   onZones?: (z: Zone[]) => void
@@ -80,6 +81,8 @@ export default function Chart(p: Props) {
   const chart = useRef<IChartApi | null>(null)
   const series = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const markers = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
+  const newsSeries = useRef<ISeriesApi<'Histogram'> | null>(null)
+  const newsKey = useRef('')
   const indSeries = useRef<{ key: string; series: ISeriesApi<SeriesType>[] }>({ key: '', series: [] })
   const indFrame = useRef(0)
   const priceDec = useRef(0)                      // précision appliquée à l'axe des prix
@@ -118,6 +121,12 @@ export default function Chart(p: Props) {
       rightPriceScale: { borderColor: '#2a2e39' },
       timeScale: { borderColor: '#2a2e39', timeVisible: true, secondsVisible: false, rightOffset: 8 },
     })
+    // annonces économiques : barres verticales pleine hauteur, sur une échelle invisible, dessinées DERRIÈRE les bougies
+    newsSeries.current = c.addSeries(HistogramSeries, {
+      priceScaleId: 'news', lastValueVisible: false, priceLineVisible: false, base: 0,
+      priceFormat: { type: 'price', precision: 0, minMove: 1 },
+    })
+    c.priceScale('news').applyOptions({ visible: false, scaleMargins: { top: 0, bottom: 0 } })
     const s = c.addSeries(CandlestickSeries, {
       upColor: '#26a69a', downColor: '#ef5350', wickUpColor: '#26a69a', wickDownColor: '#ef5350',
       borderVisible: false,
@@ -498,8 +507,31 @@ export default function Chart(p: Props) {
   }
   useEffect(() => { renderZones() }, [p.zones]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  /** annonces : une barre par bougie qui contient au moins une annonce (couleur de l'impact le plus fort).
+   *  Seulement sur des bougies existantes : une heure sans bougie ajouterait une case à l'axe du temps. */
+  function renderNews() {
+    const ns = newsSeries.current
+    if (!ns) return
+    const tf = view.current.tf, b = bars.current
+    const list = latest.current.news
+    const key = `${view.current.symbol}|${tf}|${b[0]?.time}|${b[b.length - 1]?.time}|${list.map((x) => x.id).join(',')}`
+    if (key === newsKey.current) return
+    newsKey.current = key
+    const rank = { holiday: 0, low: 1, medium: 2, high: 3 } as const
+    const best = new Map<number, number>()
+    for (const e of list) {
+      const k = e.time - (e.time % tf)
+      if (!findBar(k)) continue
+      best.set(k, Math.max(best.get(k) ?? 0, rank[e.impact]))
+    }
+    const col = ['#9598a133', '#9598a14d', '#ffa72659', '#ef535066']
+    ns.setData([...best.entries()].sort((x, y) => x[0] - y[0]).map(([k, r]) => ({ time: t(k), value: 1, color: col[r] })))
+  }
+  useEffect(() => { newsKey.current = ''; renderNews() }, [p.news]) // eslint-disable-line react-hooks/exhaustive-deps
+
   function renderIndicators() {
     renderZones()
+    renderNews()
     const c = chart.current
     if (!c) return
     const list = latest.current.indicators.filter((i) => i.visible && indicatorDef(i.id) && shownOnTf(i.tfs, view.current.tf))
@@ -725,6 +757,7 @@ export default function Chart(p: Props) {
   }
 
   const up = legend ? legend.close >= legend.open : true
+  const legendNews = legend ? p.news.filter((e) => e.time - (e.time % p.tf) === legend.time) : []
   const fmt = (n: number) => n.toFixed(n >= 100 ? 2 : 5)
   return (
     <div className="chart-wrap">
@@ -738,6 +771,16 @@ export default function Chart(p: Props) {
         )}
         <span className="muted"> · {count} bougies</span>
       </div>
+      {legendNews.length > 0 && (
+        <div className="legend-news">
+          {legendNews.map((e) => (
+            <div key={e.id} className={`news-${e.impact}`}>
+              {new Date(e.time * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} {e.currency} · {e.title}
+              {e.forecast || e.previous ? <span className="muted"> (prévu {e.forecast ?? '—'}, précédent {e.previous ?? '—'})</span> : null}
+            </div>
+          ))}
+        </div>
+      )}
       <div ref={box} className="chart" />
       <canvas ref={band} className="trend-band" />
     </div>

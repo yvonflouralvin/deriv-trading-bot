@@ -277,6 +277,8 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  news: (q: { symbol?: string; currencies?: string; impact?: NewsImpact; start?: number; end?: number }) =>
+    call<NewsList>(`/news?${new URLSearchParams(Object.entries(q).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)])).toString()}`),
   simAccounts: () => call<SimAccount[]>('/sim/accounts'),
   simAccount: (id: number) => call<SimAccount>(`/sim/accounts/${id}`),
   simCreate: (b: SimSettings & { balance: number }) => call<SimAccount>('/sim/accounts', { method: 'POST', body: JSON.stringify(b) }),
@@ -413,6 +415,12 @@ export interface SimOrder {
   position_id: number | null
   reason: string | null
 }
+
+export type NewsImpact = 'low' | 'medium' | 'high'
+export interface NewsEvent { id: number; time: number; currency: string; title: string; impact: NewsImpact | 'holiday'; forecast: string | null; previous: string | null; actual: string | null }
+export interface NewsPrefs { show: boolean; impact: NewsImpact; scope: 'symbol' | 'all' }
+export const DEFAULT_NEWS: NewsPrefs = { show: true, impact: 'medium', scope: 'symbol' }
+export interface NewsList { currencies: string[] | null; updated_at: number | null; events: NewsEvent[] }
 
 export interface SimLedger { id: number; ts: number; kind: string; amount: number; balance: number; note: string | null; position_id: number | null }
 

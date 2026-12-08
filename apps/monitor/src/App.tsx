@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
-import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, type SimOrder, type SimPosition, type Timeframe } from './api'
+import { api, auth, AuthError, type BacktestTrade, type CollectorStatus, DEFAULT_NEWS, type NewsEvent, type NewsPrefs, type SimOrder, type SimPosition, type Timeframe } from './api'
 import Chart, { type ChartHandle } from './Chart'
 import type { ProjectionInstance, ProjectionStats } from './projection'
 import type { IndicatorInstance } from './indicators'
@@ -32,19 +32,21 @@ interface Prefs {
   measureLot: number
   measureLots: Record<string, number>
   zones: ZoneSettings
+  news: NewsPrefs
 }
+const NO_NEWS: NewsEvent[] = []
 type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrade[] }
 
 function loadPrefs(): Prefs {
   const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], magnet: true, showTrades: true, trendBand: true,
     indicators: [], signalTools: [], projections: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
-    measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES }
+    measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES, news: DEFAULT_NEWS }
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS) ?? '{}')
     if (saved.toolboxTab === 'method') saved.toolboxTab = 'indicators'      // onglet Méthode retiré
     delete saved.method
     delete saved.tab                                                          // ancien panneau de droite
-    return { ...def, ...saved, zones: { ...DEFAULT_ZONES, ...(saved.zones ?? {}) } }
+    return { ...def, ...saved, zones: { ...DEFAULT_ZONES, ...(saved.zones ?? {}) }, news: { ...DEFAULT_NEWS, ...(saved.news ?? {}) } }
   } catch {
     return def
   }
@@ -91,6 +93,8 @@ export default function App() {
   const [drawings, setDrawings] = useState<readonly Drawing[]>([])
   const [price, setPrice] = useState<number | null>(null)
   const [simPositions, setSimPositions] = useState<SimPosition[]>([])
+  // annonces économiques marquées sur le graphique (devises de l'actif, impact minimum choisi dans l'onglet News)
+  const [news, setNews] = useState<NewsEvent[]>([])
   const [simOrders, setSimOrders] = useState<SimOrder[]>([])
   const [selected, setSelected] = useState<readonly string[]>([])
   const [zones, setZones] = useState<Zone[]>([])
@@ -140,6 +144,16 @@ export default function App() {
     }
   }), []) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { post({ type: 'hello' }) }, [])
+  // annonces du graphique : un an en arrière (l'historique se construit depuis la mise en service), rafraîchies toutes les 10 min
+  useEffect(() => {
+    if (!prefs.news.show) return
+    let stop = false
+    const load = () => api.news({ symbol: prefs.symbol, impact: prefs.news.impact, start: Math.floor(Date.now() / 1000) - 365 * 86400 })
+      .then((d) => { if (!stop) setNews(d.events) }).catch(() => {})
+    load()
+    const id = window.setInterval(load, 10 * 60_000)
+    return () => { stop = true; window.clearInterval(id) }
+  }, [prefs.symbol, prefs.news.show, prefs.news.impact])
   // l'onglet du graphique publie ce que la boîte à outils affiche
   useEffect(() => { if (view === 'graphique') post(chartState()) }, [drawings, zones, toolSignals, projStats, price, selected, live]) // eslint-disable-line react-hooks/exhaustive-deps
   // l'onglet des outils publie les positions simulées à dessiner sur le graphique
@@ -235,6 +249,7 @@ export default function App() {
       drawings={drawings} chart={hasChart ? chartHandle : remoteChart} onClearDrawings={barProps.onClearDrawings}
       accountId={prefs.simAccountId} onAccountId={(simAccountId) => update({ simAccountId })}
       onSimPositions={setSimPositions} onSimOrders={setSimOrders} simSignal={simSignal}
+      newsPrefs={prefs.news} onNewsPrefs={(n) => update({ news: n })}
       measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
       measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
       fees={fees}
@@ -312,6 +327,7 @@ export default function App() {
           measureLots={prefs.measureLots}
           fees={fees}
           simPositions={simPositions}
+          news={prefs.news.show ? news : NO_NEWS}
           simOrders={simOrders}
           zones={prefs.zones}
           onZones={setZones}

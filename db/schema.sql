@@ -351,3 +351,20 @@ CREATE TABLE IF NOT EXISTS sim_orders (
 );
 CREATE INDEX IF NOT EXISTS sim_orders_pending ON sim_orders (symbol) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS sim_orders_account ON sim_orders (account_id, id DESC);
+
+-- Calendrier économique (services/collector/news.py) ---------------------------------------------------------
+CREATE TABLE IF NOT EXISTS economic_events (
+    id          bigserial PRIMARY KEY,
+    source      text NOT NULL,
+    ts          timestamptz NOT NULL,
+    currency    text NOT NULL,
+    title       text NOT NULL,
+    impact      text NOT NULL CHECK (impact IN ('high', 'medium', 'low', 'holiday')),
+    forecast    text,
+    previous    text,
+    actual      text,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    updated_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (source, ts, currency, title)
+);
+CREATE INDEX IF NOT EXISTS economic_events_ts ON economic_events (ts);

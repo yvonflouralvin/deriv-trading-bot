@@ -4,6 +4,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, type Timeframe, type CommissionMode, type OrderType, type SimAccount, type SimLedger, type SimOrder, type SimPosition, type SimSettings } from './api'
+import NewsTab from './News'
+import type { NewsPrefs } from './api'
 import NumberField from './NumberField'
 import type { ChartHandle } from './Chart'
 import { drawingTfs } from './drawingVis'
@@ -13,10 +15,10 @@ import type { Zone, ZoneSettings } from './zones'
 import { SIGNAL_TOOLS, newSignalTool, signalToolDef, signalToolLabel, type SignalInstance, type SignalResult } from './signals'
 import { corrText, leadText, newProjection, type ProjectionInstance, type ProjectionStats } from './projection'
 
-export type ToolboxTab = 'watchlist' | 'trends' | 'strategies' | 'indicators' | 'signals' | 'projection' | 'objects' | 'trading'
+export type ToolboxTab = 'watchlist' | 'trends' | 'strategies' | 'indicators' | 'signals' | 'projection' | 'news' | 'objects' | 'trading'
 const TABS: { id: ToolboxTab; label: string }[] = [
   { id: 'watchlist', label: 'Watchlist' }, { id: 'trends', label: 'Tendances' }, { id: 'strategies', label: 'Stratégies' },
-  { id: 'indicators', label: 'Indicateurs' }, { id: 'signals', label: 'Signaux' }, { id: 'projection', label: 'Projection' }, { id: 'objects', label: 'Objets' }, { id: 'trading', label: 'Trading' },
+  { id: 'indicators', label: 'Indicateurs' }, { id: 'signals', label: 'Signaux' }, { id: 'projection', label: 'Projection' }, { id: 'news', label: 'News' }, { id: 'objects', label: 'Objets' }, { id: 'trading', label: 'Trading' },
 ]
 
 // ---- outils de dessin proposés --------------------------------------------------
@@ -81,6 +83,8 @@ interface Props {
   onSimPositions: (p: SimPosition[]) => void
   onSimOrders: (o: SimOrder[]) => void
   simSignal: number
+  newsPrefs: NewsPrefs
+  onNewsPrefs: (n: NewsPrefs) => void
   measureLot: number
   onMeasureLot: (v: number) => void
   measureLots: Record<string, number>
@@ -115,6 +119,7 @@ export default function Toolbox(p: Props) {
         {p.tab === 'signals' && <SignalsTab {...p} />}
         {p.tab === 'projection' && <ProjectionTab {...p} />}
         {p.tab === 'objects' && <ObjectsTab {...p} />}
+        {p.tab === 'news' && <NewsTab symbol={p.symbol} prefs={p.newsPrefs} onPrefs={p.onNewsPrefs} />}
         {p.tab === 'trading' && <TradingTab {...p} />}
       </div>
     </aside>
