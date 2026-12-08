@@ -236,6 +236,7 @@ export function aiParamDefs(): IndicatorParam[] {
     { key: 'mem', label: 'Mémoire : exemples max (0 = tous)', default: d.mem, min: 0, max: 20000, step: 100 },
     { key: 'epochs', label: 'Passes d\'apprentissage', default: d.epochs, min: 1, max: 200, step: 1 },
     { key: 'seuil', label: 'Seuil « confiant » (%)', default: d.seuil, min: 50, max: 95, step: 1 },
+    { key: 'balance', label: 'Neutraliser la tendance de fond (1 = oui)', default: d.balance, min: 0, max: 1, step: 1 },
   ]
 }
 export const aiParamsOf = (p: Record<string, number>) => Object.fromEntries(aiParamDefs().map((x) => [x.key, p[x.key] ?? x.default]))
@@ -405,7 +406,9 @@ export const INDICATORS: IndicatorDef[] = [
     description: 'Probabilité (0–100 %) que le prix soit plus haut dans N bougies, donnée par un réseau de neurones appris '
       + 'sur l’historique chargé de cette paire et de cette unité de temps, sans jamais voir le futur (réappris régulièrement). '
       + 'Vert au-dessus du seuil, rouge en dessous de 100 − seuil. La « justesse » de la légende est mesurée sur des '
-      + 'prédictions faites avant de connaître le résultat : 50 % = pas mieux qu’une pièce. Plus d’historique chargé = '
+      + 'prédictions faites avant de connaître le résultat : 50 % = pas mieux qu’une pièce ; « hausses vues » / « baisses vues » : '
+      + 'part des hausses (baisses) réelles que l’outil avait annoncées. Par défaut, la tendance de fond est neutralisée : '
+      + 'hausses et baisses pèsent autant à l’apprentissage, l’outil ne se contente pas de répéter la tendance. Plus d’historique chargé = '
       + 'plus d’exemples pour apprendre. Aide à l’analyse, pas une certitude.',
     params: aiParamDefs(),
     colors: ['#b388ff'],
@@ -417,7 +420,9 @@ export const INDICATORS: IndicatorDef[] = [
       if (r) {
         const s = r.stats
         const n = (v: number) => v.toLocaleString('fr-FR')
+        const nUp = Math.round(s.upRate * s.known), nDn = s.known - nUp
         ln.name = s.known ? `IA ↑${q.h} · justesse ${pct(s.hits / s.known)} (${n(s.known)})`
+          + (nUp && nDn ? ` · hausses vues ${pct(s.upHits / nUp)} · baisses vues ${pct(s.dnHits / nDn)}` : '')
           + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${n(s.confKnown)})` : ' · jamais confiant') : `IA ↑${q.h}`
         ln.data = r.prob.flatMap((v, i) => (v == null || i >= closed.length ? [] : [{
           time: closed[i].time, value: 100 * v,
