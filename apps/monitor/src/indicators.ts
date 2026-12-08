@@ -18,6 +18,7 @@ export interface IndicatorLine {
   color: string
   kind: 'line' | 'histogram'
   data: { time: number; value: number; color?: string }[]
+  hideLabel?: boolean          // pas d'étiquette de dernière valeur sur l'axe (ex. ligne de tendance cassée)
 }
 
 export interface IndicatorOutput {
@@ -135,6 +136,82 @@ export function atrSeries(b: Candle[], n = 14): Num[] {
   return wilder(trueRange(b), n)
 }
 
+// ---- lignes de tendance automatiques ---------------------------------------------
+export interface Trendline {
+  side: 'res' | 'sup'           // res = ligne baissière (sommets descendants) ; sup = haussière (creux montants)
+  a: number; b: number          // indices des deux pivots d'ancrage
+  pa: number; slope: number     // prix au pivot a, pente par bougie
+  confirmed: number             // indice où la ligne est connue (pivot b + k bougies)
+  end: number                   // dernière bougie tracée (cassure, ou dernière bougie)
+  broken: boolean
+  touches: number
+}
+
+/**
+ * Lignes de tendance tracées comme à la main : une ligne baissière relie deux sommets (pivots) descendants,
+ * une ligne haussière deux creux montants. Valide si aucune clôture ne la franchit entre ses deux points
+ * d'ancrage. Elle n'existe qu'une fois le 2e pivot confirmé (k bougies plus tard) ; si le prix l'a déjà
+ * franchie à ce moment-là, elle n'aurait jamais été tracée en direct : on l'écarte. Cassure = 1re clôture
+ * au-delà de la ligne ensuite. On garde les `n` lignes les plus récentes de chaque côté, sans doublon.
+ */
+export function trendlines(b: Candle[], p: { k: number; n: number; span: number; touches: number; tol: number }): Trendline[] {
+  const k = Math.max(1, Math.round(p.k)), A = wilder(trueRange(b), 14)
+  const piv: { i: number; hi: boolean }[] = []
+  for (let i = k; i < b.length - k; i++) {
+    let hi = true, lo = true
+    for (let j = i - k; j <= i + k && (hi || lo); j++) {
+      if (j === i) continue
+      if (j < i ? b[j].high >= b[i].high : b[j].high > b[i].high) hi = false
+      if (j < i ? b[j].low <= b[i].low : b[j].low < b[i].low) lo = false
+    }
+    if (hi) piv.push({ i, hi: true })
+    if (lo) piv.push({ i, hi: false })
+  }
+  const last = b.length - 1, out: Trendline[] = []
+  for (const side of ['res', 'sup'] as const) {
+    const res = side === 'res'
+    const pts = piv.filter((x) => x.hi === res).map((x) => x.i)
+    const px = (i: number) => (res ? b[i].high : b[i].low)
+    const chosen: Trendline[] = []
+    for (let m = pts.length - 1; m >= 1 && chosen.length < p.n; m--) {
+      const bi = pts[m]
+      // ancrage le plus ancien possible (ligne la plus longue) parmi les pivots plus hauts (res) / plus bas (sup)
+      for (let q = 0; q < m; q++) {
+        const ai = pts[q]
+        if (bi - ai < 2 * k || bi - ai > p.span) continue
+        if (res ? px(bi) >= px(ai) : px(bi) <= px(ai)) continue
+        const slope = (px(bi) - px(ai)) / (bi - ai), at = (i: number) => px(ai) + slope * (i - ai)
+        let ok = true
+        for (let i = ai + 1; i < bi && ok; i++) if (res ? b[i].close > at(i) : b[i].close < at(i)) ok = false
+        if (!ok) continue
+        const confirmed = bi + k
+        if (confirmed > last) break                                          // 2e pivot pas encore confirmé
+        let end = last, broken = false
+        for (let i = bi + 1; i <= last; i++) {
+          if (res ? b[i].close > at(i) : b[i].close < at(i)) { end = i; broken = true; break }
+        }
+        if (broken && end <= confirmed) continue                             // franchie avant d'être connue
+        let touches = 0
+        for (let i = ai; i <= end; i++) {
+          const a = A[i] ?? 0
+          if (Math.abs(px(i) - at(i)) <= p.tol * a) { touches++; i += k }    // une touche par groupe de bougies
+        }
+        if (touches < p.touches) continue
+        const al = A[last] ?? 0
+        const cand: Trendline = { side, a: ai, b: bi, pa: px(ai), slope, confirmed, end, broken, touches }
+        // doublons : même point d'ancrage, ou quasi la même droite → on garde celle qui a le plus de touches
+        const twin = chosen.findIndex((c) => c.a === ai || c.b === bi || c.a === bi || c.b === ai
+          || (Math.abs((c.pa + c.slope * (last - c.a)) - at(last)) < 0.3 * al && Math.abs(c.slope - slope) * 20 < 0.5 * al))
+        if (twin < 0) chosen.push(cand)
+        else if (touches > chosen[twin].touches) chosen[twin] = cand
+        break
+      }
+    }
+    out.push(...chosen)
+  }
+  return out
+}
+
 function line(name: string, color: string, bars: Candle[], vals: Num[]): IndicatorLine {
   return { name, color, kind: 'line', data: vals.flatMap((v, i) => (v == null || !Number.isFinite(v) ? [] : [{ time: bars[i].time, value: v }])) }
 }
@@ -216,6 +293,41 @@ export const INDICATORS: IndicatorDef[] = [
       })
       const k = smoothSma(raw, p.smooth), d = smoothSma(k, p.d)
       return { lines: [line('%K', c[0], b, k), line('%D', c[1], b, d)], levels: [20, 80] }
+    },
+  },
+  {
+    id: 'trendlines', name: 'Lignes de tendance (auto)', short: 'Trendlines', placement: 'overlay',
+    description: 'Trace automatiquement les lignes de tendance : baissières (sommets descendants, rouge) et haussières '
+      + '(creux montants, vert). Une ligne n’apparaît qu’une fois son 2e point confirmé ; cassée (clôture au-delà), elle '
+      + 's’arrête et devient pâle.',
+    params: [
+      { key: 'k', label: 'Sommets / creux : bougies de chaque côté', default: 5, min: 2, max: 30 },
+      { key: 'n', label: 'Lignes par côté', default: 3, min: 1, max: 5 },
+      { key: 'span', label: 'Écart max entre les 2 points (bougies)', default: 150, min: 10, max: 1000 },
+      { key: 'touches', label: 'Touches minimum (2 = les 2 points)', default: 2, min: 2, max: 6 },
+      { key: 'tol', label: 'Tolérance d’une touche (× ATR)', default: 0.2, min: 0.05, max: 1, step: 0.05 },
+      { key: 'broken', label: 'Garder les lignes cassées (1 = oui)', default: 1, min: 0, max: 1 },
+    ],
+    colors: ['#ef5350', '#26a69a'],
+    compute: (b, p, c) => {
+      const all = trendlines(b, { k: p.k, n: p.n, span: p.span, touches: p.touches, tol: p.tol })
+      const lines: IndicatorLine[] = []
+      // nombre de courbes fixe (n par côté) : le graphique crée ses séries une fois pour toutes
+      for (const side of ['res', 'sup'] as const) {
+        const list = all.filter((x) => x.side === side && (p.broken || !x.broken))
+        for (let s = 0; s < Math.max(1, Math.min(5, Math.round(p.n))); s++) {
+          const x = list[s], base = side === 'res' ? c[0] : c[1]
+          if (!x) { lines.push({ name: '', color: base, kind: 'line', data: [], hideLabel: true }); continue }
+          const col = x.broken ? `${base.slice(0, 7)}88` : base
+          const at = (i: number) => x.pa + x.slope * (i - x.a)
+          lines.push({
+            name: `${side === 'res' ? 'Baissière' : 'Haussière'}${x.touches > 2 ? ` (${x.touches} touches)` : ''}`,
+            color: col, kind: 'line', hideLabel: x.broken,
+            data: [{ time: b[x.a].time, value: at(x.a), color: col }, { time: b[x.end].time, value: at(x.end), color: col }],
+          })
+        }
+      }
+      return { lines }
     },
   },
   {

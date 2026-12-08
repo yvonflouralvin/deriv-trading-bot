@@ -537,7 +537,10 @@ export default function Chart(p: Props) {
     let n = 0
     for (const { out } of outs) {
       for (const l of out.lines) {
-        indSeries.current.series[n++]?.setData(l.data.map((d) => ({ time: t(d.time), value: d.value, ...(d.color ? { color: d.color } : {}) })))
+        const sr = indSeries.current.series[n++]
+        if (!sr) continue
+        if (l.hideLabel !== undefined) sr.applyOptions({ lastValueVisible: !l.hideLabel, title: l.hideLabel ? '' : l.name })
+        sr.setData(l.data.map((d) => ({ time: t(d.time), value: d.value, ...(d.color ? { color: d.color } : {}) })))
       }
     }
   }
