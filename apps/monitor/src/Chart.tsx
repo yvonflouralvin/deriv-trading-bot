@@ -26,7 +26,7 @@ import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
 import { MEASURE_KINDS, pipSize, tradeCalc, usd, type FeeModel } from './instruments'
 import { computeSignals, signalToolDef, type SignalInstance, type SignalResult } from './signals'
-import { AI_READY_EVENT } from './aiClient'
+import { AI_READY_EVENT, setAiContext } from './aiClient'
 import { invertBars, projectionStats, type ProjectionInstance, type ProjectionStats } from './projection'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
 
@@ -537,6 +537,7 @@ export default function Chart(p: Props) {
   useEffect(() => { newsKey.current = ''; renderNews() }, [p.news]) // eslint-disable-line react-hooks/exhaustive-deps
 
   function renderIndicators() {
+    setAiContext(view.current.symbol, view.current.tf)
     renderZones()
     renderNews()
     const c = chart.current
@@ -697,6 +698,7 @@ export default function Chart(p: Props) {
   /** Marqueurs : trades du moteur (sauf stratégies masquées), historique affiché à la demande, trades simulés. */
   function redrawMarkers() {
     if (!chart.current || !markers.current) return
+    setAiContext(view.current.symbol, view.current.tf)
     const tf = view.current.tf
     const first = bars.current[0]?.time ?? 0
     const snap = (x: number) => x - (x % tf)      // un marqueur doit tomber sur une bougie

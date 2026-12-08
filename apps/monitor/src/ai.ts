@@ -21,13 +21,14 @@ export interface AiParams {
   retrain: number    // réapprendre toutes les N bougies
   ens: number        // nombre de réseaux moyennés
   mem: number        // exemples d'apprentissage max (les plus récents ; 0 = tous)
+  hist: number       // bougies d'historique chargées pour apprendre, en plus de celles affichées (0 = affichées seulement)
   epochs: number     // passes d'apprentissage
   seuil: number      // seuil « confiant » en % (ex. 60 → > 60 % ou < 40 %)
   balance: number    // 1 = hausses et baisses pèsent autant à l'apprentissage (neutralise la tendance de fond)
   l2?: number        // régularisation (interne)
 }
 
-export const AI_DEFAULTS: AiParams = { h: 6, n: 10, model: 1, train: 300, retrain: 50, ens: 3, mem: 2000, epochs: 10, seuil: 60, balance: 1 }
+export const AI_DEFAULTS: AiParams = { h: 6, n: 10, model: 1, train: 300, retrain: 100, ens: 3, mem: 20000, hist: 20000, epochs: 10, seuil: 60, balance: 1 }
 
 export interface AiStats {
   known: number          // prédictions dont le résultat est connu
@@ -151,6 +152,9 @@ export function trainNet(X: number[][], y: number[], hidden: number[], epochs: n
     }
   }
   const sizes = net.sizes, L = net.W.length
+  // régularisation allégée quand les exemples sont nombreux (réglée sur 1 500 exemples ; mesuré sur M5 / M15 réels :
+  // 20 000 exemples avec régularisation fixe → réseau constant à 50 % ; allégée → meilleur que sur 1 500 exemples)
+  l2 *= Math.min(1, 1500 / X.length)
   const Xs = X.map((f) => standardize(net, f))
   const P = [...net.W, ...net.B], M = P.map((p) => new Float64Array(p.length)), V = P.map((p) => new Float64Array(p.length))
   const G = P.map((p) => new Float64Array(p.length))
@@ -218,7 +222,8 @@ export function predict(net: Net, f: number[]): number {
  *  au plus qu'un modèle au lieu de tout l'historique. */
 const netCache = new Map<string, Net[]>()
 
-export function walkForward(b: AiBar[], q: Partial<AiParams>): AiResult {
+/** `from` : première bougie où une prédiction est demandée (les précédentes ne servent qu'à apprendre). */
+export function walkForward(b: AiBar[], q: Partial<AiParams>, from = 0): AiResult {
   const p: AiParams = { ...AI_DEFAULTS, ...q }
   const h = Math.max(1, Math.round(p.h)), N = Math.max(2, Math.round(p.n)), R = Math.max(1, Math.round(p.retrain))
   const hidden = LAYERS[Math.max(0, Math.min(3, Math.round(p.model)))]
@@ -234,7 +239,7 @@ export function walkForward(b: AiBar[], q: Partial<AiParams>): AiResult {
   let first = -1, cnt = 0
   for (let k = 0; k < b.length; k++) {
     if (k - h >= 0 && valid(k - h)) cnt++
-    if (cnt >= p.train) { first = k; break }
+    if (cnt >= p.train && k >= from) { first = k; break }
   }
   let models = 0, ups = 0
   let prevNets: Net[] | undefined

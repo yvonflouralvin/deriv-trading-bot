@@ -233,7 +233,8 @@ export function aiParamDefs(): IndicatorParam[] {
     { key: 'ens', label: 'Réseaux moyennés', default: d.ens, min: 1, max: 9, step: 1 },
     { key: 'train', label: 'Exemples avant la 1re prédiction', default: d.train, min: 100, max: 5000, step: 50 },
     { key: 'retrain', label: 'Réapprendre toutes les N bougies', default: d.retrain, min: 5, max: 1000, step: 5 },
-    { key: 'mem', label: 'Mémoire : exemples max (0 = tous)', default: d.mem, min: 0, max: 20000, step: 100 },
+    { key: 'hist', label: 'Historique d\'apprentissage en plus (bougies, 0 = affichées seulement)', default: d.hist, min: 0, max: 100000, step: 1000 },
+    { key: 'mem', label: 'Mémoire : exemples max (0 = tous)', default: d.mem, min: 0, max: 100000, step: 1000 },
     { key: 'epochs', label: 'Passes d\'apprentissage', default: d.epochs, min: 1, max: 200, step: 1 },
     { key: 'seuil', label: 'Seuil « confiant » (%)', default: d.seuil, min: 50, max: 95, step: 1 },
     { key: 'balance', label: 'Neutraliser la tendance de fond (1 = oui)', default: d.balance, min: 0, max: 1, step: 1 },
@@ -407,9 +408,9 @@ export const INDICATORS: IndicatorDef[] = [
       + 'sur l’historique chargé de cette paire et de cette unité de temps, sans jamais voir le futur (réappris régulièrement). '
       + 'Vert au-dessus du seuil, rouge en dessous de 100 − seuil. La « justesse » de la légende est mesurée sur des '
       + 'prédictions faites avant de connaître le résultat : 50 % = pas mieux qu’une pièce ; « hausses vues » / « baisses vues » : '
-      + 'part des hausses (baisses) réelles que l’outil avait annoncées. Par défaut, la tendance de fond est neutralisée : '
-      + 'hausses et baisses pèsent autant à l’apprentissage, l’outil ne se contente pas de répéter la tendance. Plus d’historique chargé = '
-      + 'plus d’exemples pour apprendre. Aide à l’analyse, pas une certitude.',
+      + 'part des hausses (baisses) réelles que l’outil avait annoncées. Le réseau apprend aussi sur un long historique de la base '
+      + '(20 000 bougies par défaut, en plus de celles affichées). Par défaut, la tendance de fond est neutralisée : '
+      + 'hausses et baisses pèsent autant à l’apprentissage, l’outil ne se contente pas de répéter la tendance. Aide à l’analyse, pas une certitude.',
     params: aiParamDefs(),
     colors: ['#b388ff'],
     compute: (b, p, c) => {
