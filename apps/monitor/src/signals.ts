@@ -5,6 +5,7 @@
 
 import type { Candle } from './api'
 import { atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
+import { detectFigures, figureParams } from './figures'
 
 export interface ToolSignal {
   time: number                  // ouverture de la bougie du signal (le signal est connu à sa clôture)
@@ -94,80 +95,9 @@ function candles(b: Candle[], p: Record<string, number>): RawSignal[] {
   return out
 }
 
-// ---- figures ------------------------------------------------------------------------------------------
-interface Pivot { i: number; price: number; hi: boolean }
-
-/** Sommets / creux : plus haut (bas) que les k bougies de chaque côté. Connu seulement k bougies après coup. */
-function pivots(b: Candle[], k: number): Pivot[] {
-  const out: Pivot[] = []
-  for (let i = k; i < b.length - k; i++) {
-    let hi = true, lo = true
-    for (let j = i - k; j <= i + k && (hi || lo); j++) {
-      if (j === i) continue
-      if (j < i ? b[j].high >= b[i].high : b[j].high > b[i].high) hi = false
-      if (j < i ? b[j].low <= b[i].low : b[j].low < b[i].low) lo = false
-    }
-    if (hi) out.push({ i, price: b[i].high, hi: true })
-    if (lo) out.push({ i, price: b[i].low, hi: false })
-  }
-  return out
-}
-
-/** Figures confirmées par une clôture de cassure ; objectif = hauteur reportée, stop = au-delà de la figure. */
+// ---- figures (détection commune avec l'indicateur « Figures (tracé) », voir figures.ts) -------------------
 function figures(b: Candle[], p: Record<string, number>): RawSignal[] {
-  const k = Math.max(1, Math.round(p.pivot)), A = atrSeries(b, p.atr), P = pivots(b, k), out: RawSignal[] = []
-  const highs = P.filter((x) => x.hi), lows = P.filter((x) => !x.hi)
-  const used = new Set<string>()
-  const push = (key: string, s: RawSignal) => { if (!used.has(key)) { used.add(key); out.push(s) } }
-  // double sommet / creux : deux pivots proches, séparés d'au moins 6 bougies, creux / pic intermédiaire assez profond ;
-  // confirmé quand une clôture franchit ce creux / pic (ligne de cou) dans les `wait` bougies
-  if (p.double) {
-    for (const [list, top] of [[highs, true], [lows, false]] as const) {
-      for (let m = 1; m < list.length; m++) {
-        const a = list[m - 1], c = list[m], at = A[c.i]
-        if (at == null || c.i - a.i < 6 || Math.abs(a.price - c.price) > p.tol * at) continue
-        let neck = top ? Infinity : -Infinity
-        for (let j = a.i; j <= c.i; j++) neck = top ? Math.min(neck, b[j].low) : Math.max(neck, b[j].high)
-        const ext = top ? Math.max(a.price, c.price) : Math.min(a.price, c.price)
-        const height = Math.abs(ext - neck)
-        if (height < p.height * at) continue
-        for (let j = c.i + k; j < Math.min(b.length, c.i + k + p.wait); j++) {
-          if (top ? b[j].high > ext : b[j].low < ext) break                                  // figure annulée
-          if (top ? b[j].close < neck : b[j].close > neck) {
-            const target = top ? neck - height : neck + height
-            push(`d${a.i}-${c.i}`, { i: j, side: top ? 'down' : 'up', label: top ? 'Double sommet' : 'Double creux', target, stop: ext,
-              detail: `${top ? 'Double sommet' : 'Double creux'} · ligne de cou ${px(neck)} · objectif ${px(target)} · stop ${px(ext)}` })
-            break
-          }
-        }
-      }
-    }
-  }
-  // triangles : deux derniers sommets et deux derniers creux connus ; cassure d'une des deux droites
-  if (p.triangle) {
-    for (let i = 2 * k + 10; i < b.length; i++) {
-      const at = A[i]
-      if (at == null) continue
-      const hs = highs.filter((x) => x.i + k <= i - 1).slice(-2), ls = lows.filter((x) => x.i + k <= i - 1).slice(-2)
-      if (hs.length < 2 || ls.length < 2 || i - Math.min(hs[0].i, ls[0].i) > 60) continue
-      const dh = hs[1].price - hs[0].price, dl = ls[1].price - ls[0].price, flat = 0.3 * at
-      const kind = dh < -flat && dl > flat ? 'symétrique' : Math.abs(dh) <= flat && dl > flat ? 'ascendant' : dh < -flat && Math.abs(dl) <= flat ? 'descendant' : null
-      if (!kind) continue
-      const lineAt = (p0: Pivot, p1: Pivot, x: number) => p0.price + ((p1.price - p0.price) * (x - p0.i)) / (p1.i - p0.i)
-      const top = lineAt(hs[0], hs[1], i), bot = lineAt(ls[0], ls[1], i)
-      if (top - bot < 0.5 * at) continue                                                       // triangle déjà refermé
-      const key = `t${hs[0].i}-${hs[1].i}-${ls[0].i}-${ls[1].i}`
-      const height = Math.max(hs[0].price, hs[1].price) - Math.min(ls[0].price, ls[1].price)
-      const prevTop = lineAt(hs[0], hs[1], i - 1), prevBot = lineAt(ls[0], ls[1], i - 1)
-      if (b[i].close > top + 0.1 * at && b[i - 1].close <= prevTop + 0.1 * at)
-        push(key, { i, side: 'up', label: 'Triangle ↑', target: top + height, stop: bot,
-          detail: `Triangle ${kind}, cassure haussière · bord haut ${px(top)} · objectif ${px(top + height)} · stop ${px(bot)}` })
-      else if (b[i].close < bot - 0.1 * at && b[i - 1].close >= prevBot - 0.1 * at)
-        push(key, { i, side: 'down', label: 'Triangle ↓', target: bot - height, stop: top,
-          detail: `Triangle ${kind}, cassure baissière · bord bas ${px(bot)} · objectif ${px(bot - height)} · stop ${px(top)}` })
-    }
-  }
-  return out.sort((x, y) => x.i - y.i)
+  return detectFigures(b, p).map((f) => ({ i: f.j, side: f.side, label: f.label, target: f.target, stop: f.stop, detail: f.detail }))
 }
 
 export const SIGNAL_TOOLS: SignalToolDef[] = [
@@ -218,22 +148,18 @@ export const SIGNAL_TOOLS: SignalToolDef[] = [
   },
   {
     id: 'figures', name: 'Figures chartistes', short: 'Figures',
-    description: 'Double sommet / double creux et triangles (symétrique, ascendant, descendant), signalés à la CASSURE '
-      + '(clôture au-delà de la ligne de cou ou du bord). Option : objectif = hauteur de la figure reportée, stop = au-delà de la figure.',
+    description: 'Figures de retournement (double sommet / creux, épaule-tête-épaule et inversée, biseaux, diamant) et de '
+      + 'continuation (triangles, rectangles, drapeaux / fanions, tasse avec anse), signalées à la CASSURE (clôture au-delà '
+      + 'de la ligne de cou ou du bord). Option : objectif = hauteur de la figure reportée, stop = au-delà de la figure. '
+      + 'L’indicateur « Figures chartistes (tracé) » les dessine.',
     params: [
-      onOff('double', 'Doubles sommets / creux'),
-      onOff('triangle', 'Triangles'),
-      { key: 'pivot', label: 'Sommets / creux : bougies de chaque côté', default: 3, min: 1, max: 20 },
-      { key: 'tol', label: 'Écart max entre les 2 sommets (× ATR)', default: 0.5, min: 0.1, max: 3, step: 0.1 },
-      { key: 'height', label: 'Hauteur minimum (× ATR)', default: 1.5, min: 0.5, max: 10, step: 0.1 },
-      { key: 'wait', label: 'Attente max de la cassure (bougies)', default: 20, min: 1, max: 200 },
-      { key: 'atr', label: 'ATR : période', default: 14, min: 2, max: 200 },
+      ...figureParams(),
       onOff('figTp', 'Objectif = hauteur de la figure'),
       onOff('figSl', 'Stop = au-delà de la figure'),
       ...exitParams(0, 0),
     ],
     color: { up: '#42a5f5', down: '#ffa726' },
-    note: 'Évaluation sur un an (3 paires, H4, 48 h) : légèrement positif (+0,4 ATR) mais dans la marge d\'erreur. Piste à confirmer sur un long historique.',
+    note: 'Évalué sur un an (3 paires, H4, 48 h) avec les doubles et les triangles seulement : légèrement positif (+0,4 ATR) mais dans la marge d\'erreur. Les autres figures ne sont pas encore évaluées.',
     detect: (b, p) => figures(b, p),
   },
 ]
