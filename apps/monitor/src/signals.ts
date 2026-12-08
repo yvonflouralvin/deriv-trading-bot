@@ -4,7 +4,8 @@
 // l'historique chargé. Ce bilan est indicatif : il ne remplace pas une évaluation sur un long historique.
 
 import type { Candle } from './api'
-import { atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
+import { aiParamDefs, aiParamsOf, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
+import { aiResult } from './aiClient'
 import { detectFigures, figureParams } from './figures'
 
 export interface ToolSignal {
@@ -164,6 +165,35 @@ export const SIGNAL_TOOLS: SignalToolDef[] = [
   },
 ]
 
+
+// ---- IA : le réseau de neurones de l'indicateur « IA : direction du marché » (même calcul, partagé) ------------
+function aiSignals(b: Candle[], p: Record<string, number>): RawSignal[] {
+  const q = aiParamsOf(p), r = aiResult(b, q), out: RawSignal[] = []
+  if (!r) return out
+  const hi = q.seuil / 100, lo = 1 - hi
+  let prev: number | null = null
+  for (let i = 0; i < b.length && i < r.prob.length; i++) {
+    const v = r.prob[i]
+    if (v == null) { prev = null; continue }
+    // signal à l'ENTRÉE dans la zone confiante (pas à chaque bougie tant qu'elle y reste)
+    if (v >= hi && (prev == null || prev < hi)) out.push({ i, side: 'up', detail: `IA : ${fr(100 * v, 1)} % de chances de hausse dans ${q.h} bougies` })
+    else if (v <= lo && (prev == null || prev > lo)) out.push({ i, side: 'down', detail: `IA : ${fr(100 * (1 - v), 1)} % de chances de baisse dans ${q.h} bougies` })
+    prev = v
+  }
+  return out
+}
+SIGNAL_TOOLS.push({
+  id: 'ia', name: 'IA : direction du marché', short: 'IA',
+  description: 'Flèche quand la probabilité donnée par le réseau de neurones (voir l’indicateur « IA : direction du marché ») '
+    + 'passe au-dessus du seuil (hausse) ou en dessous de 100 − seuil (baisse). Le réseau est appris sur l’historique chargé, '
+    + 'sans voir le futur. À utiliser comme un avis parmi d’autres.',
+  params: [...aiParamDefs(), ...exitParams(0, 0)],
+  color: { up: '#b388ff', down: '#ff80ab' },
+  note: 'Nos essais (déc. 2026, 1 an, 3 paires, M15 à H4) : 49 à 53 % de bonnes directions sur données jamais vues, '
+    + 'c\'est-à-dire proche du hasard. Regardez la justesse affichée par l\'indicateur sur votre graphique avant de vous y fier.',
+  detect: (b, p) => aiSignals(b, p),
+})
+
 export const signalToolDef = (id: string) => SIGNAL_TOOLS.find((d) => d.id === id)
 
 export function newSignalTool(id: string): SignalInstance {
@@ -181,6 +211,7 @@ export function signalToolLabel(s: SignalInstance): string {
     const on = [q.engulf && 'avalements', q.pin && 'marteaux', q.star && 'étoiles'].filter(Boolean)
     return `${d.short} (${on.length ? on.join(', ') : 'aucun motif'})`
   }
+  if (d.id === 'ia') return `${d.short} (↑ ${q.h} bougies · modèle ${q.model} · seuil ${q.seuil} %)`
   if (d.id === 'figures') {
     const on = [q.double && 'doubles', q.triangle && 'triangles'].filter(Boolean)
     return `${d.short} (${on.length ? on.join(', ') : 'aucune'} · pivots ${q.pivot})`

@@ -26,6 +26,7 @@ import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
 import { MEASURE_KINDS, pipSize, tradeCalc, usd, type FeeModel } from './instruments'
 import { computeSignals, signalToolDef, type SignalInstance, type SignalResult } from './signals'
+import { AI_READY_EVENT } from './aiClient'
 import { invertBars, projectionStats, type ProjectionInstance, type ProjectionStats } from './projection'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
 
@@ -483,6 +484,12 @@ export default function Chart(p: Props) {
 
   // ---- indicateurs -------------------------------------------------------------
   useEffect(() => { renderIndicators() }, [p.indicators]) // eslint-disable-line react-hooks/exhaustive-deps
+  // les réseaux IA s'entraînent dans un Web Worker : redessiner quand un résultat arrive
+  useEffect(() => {
+    const on = () => { redrawMarkers(); renderIndicators() }
+    window.addEventListener(AI_READY_EVENT, on)
+    return () => window.removeEventListener(AI_READY_EVENT, on)
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** stratégies, indicateurs et zones recalculés au plus une fois par seconde pendant le flux temps réel
    *  (les recalculer à chaque tick sur des milliers de bougies bloquait le navigateur plusieurs secondes) */
@@ -545,7 +552,7 @@ export default function Chart(p: Props) {
         const idx = def.placement === 'overlay' ? 0 : ++pane
         // précision adaptée à l'amplitude des valeurs (MACD/ATR en forex : 5 décimales ; RSI : 2)
         const mx = Math.max(0, ...out.lines.flatMap((l) => l.data.slice(-300).map((d) => Math.abs(d.value))))
-        const dec = def.placement === 'overlay' ? Math.max(2, (series.current?.options().priceFormat as { precision?: number })?.precision ?? 2)
+        const dec = out.precision != null ? out.precision : def.placement === 'overlay' ? Math.max(2, (series.current?.options().priceFormat as { precision?: number })?.precision ?? 2)
           : mx < 0.01 ? 6 : mx < 1 ? 5 : mx < 100 ? 2 : 1
         const priceFormat = { type: 'price' as const, precision: dec, minMove: 10 ** -dec }
         out.lines.forEach((l, k) => {
