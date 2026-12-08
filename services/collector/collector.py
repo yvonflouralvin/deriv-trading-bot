@@ -27,6 +27,7 @@ import asyncpg
 
 from deriv import DerivClient, DerivError
 import derived
+import news
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
@@ -555,7 +556,7 @@ async def main():
     await listener.add_listener("watchlist", lambda *_: col.wake.set())
 
     background = [asyncio.create_task(col.writer()), asyncio.create_task(col.heartbeat()),
-                  asyncio.create_task(fill_all_volumes(pool))]
+                  asyncio.create_task(fill_all_volumes(pool)), asyncio.create_task(news.news_loop(pool))]
 
     async def run_sessions():
         delay = 5

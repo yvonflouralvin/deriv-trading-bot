@@ -262,6 +262,45 @@ async def candles(symbol: str, tf: int = 60, limit: int = Query(1000, ge=1, le=5
     return [dict(r) for r in reversed(rows)]
 
 
+# --------------------------------------------------------------------------- #
+# Calendrier économique (collecté par le collecteur, voir services/collector/news.py)
+# --------------------------------------------------------------------------- #
+INDEX_CCY = {"OTC_SPC": ["USD"], "OTC_NDX": ["USD"], "OTC_DJI": ["USD"], "OTC_FCHI": ["EUR"], "OTC_GDAXI": ["EUR"],
+             "OTC_AEX": ["EUR"], "OTC_SX5E": ["EUR"], "OTC_FTSE": ["GBP"], "OTC_N225": ["JPY"], "OTC_AS51": ["AUD"],
+             "OTC_HSI": ["CNY"], "OTC_SSMI": ["CHF"], "DXY": ["USD"]}
+IMPACT_RANK = {"holiday": 0, "low": 1, "medium": 2, "high": 3}
+
+
+def symbol_currencies(symbol: str) -> list[str]:
+    """devises dont les annonces font bouger l'actif (paire forex : ses deux devises ; indice : son pays)"""
+    if symbol.startswith("frx") and len(symbol) == 9:
+        return [symbol[3:6], symbol[6:9]]
+    if symbol.startswith("cry") and symbol.endswith("USD"):
+        return ["USD"]
+    return INDEX_CCY.get(symbol, [])
+
+
+@app.get("/api/news", dependencies=[Depends(auth)])
+async def news(symbol: str | None = None, currencies: str | None = None, impact: Literal["low", "medium", "high"] = "low",
+               start: int | None = None, end: int | None = None, limit: int = Query(500, ge=1, le=5000)):
+    """Annonces économiques. Devises : `currencies` (ex. EUR,USD), sinon celles de `symbol`, sinon toutes.
+    `impact` : impact minimum. Par défaut, de 7 jours avant à 8 jours après maintenant."""
+    cur = [c.strip().upper() for c in currencies.split(",") if c.strip()] if currencies else (symbol_currencies(symbol) if symbol else None)
+    now = int(time.time())
+    start = start if start is not None else now - 7 * 86400
+    end = end if end is not None else now + 8 * 86400
+    levels = [k for k, v in IMPACT_RANK.items() if v >= IMPACT_RANK[impact] and k != "holiday"]
+    async with pool.acquire() as con:
+        rows = await con.fetch("""
+            SELECT id, extract(epoch FROM ts)::bigint AS time, currency, title, impact, forecast, previous, actual
+            FROM economic_events
+            WHERE ts BETWEEN to_timestamp($1) AND to_timestamp($2) AND impact = ANY($3::text[])
+              AND ($4::text[] IS NULL OR currency = ANY($4::text[]))
+            ORDER BY ts, currency, title LIMIT $5""", start, end, levels, cur, limit)
+        last = await con.fetchval("SELECT extract(epoch FROM max(updated_at))::bigint FROM economic_events")
+    return {"currencies": cur, "updated_at": last, "events": [dict(r) for r in rows]}
+
+
 @app.get("/api/drawings/{symbol}", dependencies=[Depends(auth)])
 async def get_drawings(symbol: str):
     async with pool.acquire() as con:
