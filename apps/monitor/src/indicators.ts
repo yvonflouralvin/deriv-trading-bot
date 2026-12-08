@@ -3,6 +3,7 @@
 // « overlay » : tracé sur le graphique des prix ; « pane » : panneau séparé sous le graphique.
 
 import type { Candle } from './api'
+import { detectFigures } from './figures'
 
 export interface IndicatorParam {
   key: string
@@ -19,6 +20,8 @@ export interface IndicatorLine {
   kind: 'line' | 'histogram'
   data: { time: number; value: number; color?: string }[]
   hideLabel?: boolean          // pas d'étiquette de dernière valeur sur l'axe (ex. ligne de tendance cassée)
+  dashed?: boolean             // trait pointillé (ex. ligne de cou, objectif)
+  width?: number               // épaisseur (1 par défaut)
 }
 
 export interface IndicatorOutput {
@@ -327,6 +330,55 @@ export const INDICATORS: IndicatorDef[] = [
           })
         }
       }
+      return { lines }
+    },
+  },
+  {
+    id: 'figures', name: 'Figures chartistes (tracé)', short: 'Figures', placement: 'overlay',
+    description: 'Dessine sur le graphique les figures de l’outil de signaux « Figures » : double sommet / double creux '
+      + '(les deux sommets, le creux intermédiaire et la ligne de cou) et triangles (bords haut et bas). Une figure '
+      + 'n’apparaît qu’une fois confirmée par la clôture de cassure ; l’objectif (hauteur reportée) est tracé en pointillés.',
+    params: [
+      { key: 'double', label: 'Doubles sommets / creux (1 = oui)', default: 1, min: 0, max: 1 },
+      { key: 'triangle', label: 'Triangles (1 = oui)', default: 1, min: 0, max: 1 },
+      { key: 'pivot', label: 'Sommets / creux : bougies de chaque côté', default: 3, min: 1, max: 20 },
+      { key: 'tol', label: 'Écart max entre les 2 sommets (× ATR)', default: 0.5, min: 0.1, max: 3, step: 0.1 },
+      { key: 'height', label: 'Hauteur minimum (× ATR)', default: 1.5, min: 0.5, max: 10, step: 0.1 },
+      { key: 'wait', label: 'Attente max de la cassure (bougies)', default: 20, min: 1, max: 200 },
+      { key: 'atr', label: 'ATR : période', default: 14, min: 2, max: 200 },
+      { key: 'target', label: 'Objectif : longueur du trait (bougies, 0 = masqué)', default: 10, min: 0, max: 100 },
+    ],
+    colors: ['#42a5f5', '#ffa726', '#ab47bc'],
+    compute: (b, p, c) => {
+      // Une série ne peut porter qu'une valeur par instant : les figures sont réparties sur SLOTS « pistes » qui ne se
+      // chevauchent pas dans le temps ; dans une piste, le segment qui relie deux figures est rendu transparent.
+      const SLOTS = 4, HIDE = '#00000000'
+      const figs = detectFigures(b, p)
+      const tl = Math.max(0, Math.round(p.target))
+      const end: number[] = Array(SLOTS).fill(-1)
+      const tracks: { shape: IndicatorLine['data']; line: IndicatorLine['data']; target: IndicatorLine['data'] }[] =
+        Array.from({ length: SLOTS }, () => ({ shape: [], line: [], target: [] }))
+      const add = (arr: IndicatorLine['data'], pts: { i: number; price: number }[], col: string) => {
+        const ok = pts.filter((q, n) => q.i >= 0 && q.i < b.length && (n === 0 || q.i > pts[n - 1].i))
+        if (ok.length < 2) return
+        ok.forEach((q, n) => arr.push({ time: b[q.i].time, value: q.price, color: n === ok.length - 1 ? HIDE : col }))
+      }
+      for (const f of figs) {
+        const last = Math.min(b.length - 1, f.j + tl)
+        const s = end.findIndex((e) => e < f.start)
+        if (s < 0) continue                                    // trop de figures superposées : ignorée
+        end[s] = Math.max(last, f.j)
+        const col = f.side === 'up' ? c[0] : c[1]
+        add(tracks[s].shape, f.shape, col)
+        add(tracks[s].line, f.line, col)
+        if (tl > 0) add(tracks[s].target, [{ i: f.j, price: f.target }, { i: last, price: f.target }], c[2])
+      }
+      const lines: IndicatorLine[] = []
+      tracks.forEach((t) => {
+        lines.push({ name: '', color: c[0], kind: 'line', data: t.shape, hideLabel: true, width: 2 })
+        lines.push({ name: '', color: c[0], kind: 'line', data: t.line, hideLabel: true, dashed: true })
+        lines.push({ name: '', color: c[2], kind: 'line', data: t.target, hideLabel: true, dashed: true })
+      })
       return { lines }
     },
   },

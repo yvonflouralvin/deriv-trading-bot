@@ -13,6 +13,7 @@ import {
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
   type SeriesType,
+  type LineWidth,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
@@ -519,7 +520,7 @@ export default function Chart(p: Props) {
           const opts = { color: l.color, priceLineVisible: false, lastValueVisible: true, priceFormat, title: k === 0 || def.placement === 'overlay' ? l.name : '' }
           const sr = l.kind === 'histogram'
             ? c.addSeries(HistogramSeries, opts, idx)
-            : c.addSeries(LineSeries, { ...opts, lineWidth: 1, crosshairMarkerVisible: false }, idx)
+            : c.addSeries(LineSeries, { ...opts, lineWidth: (l.width ?? 1) as LineWidth, lineStyle: l.dashed ? LineStyle.Dashed : LineStyle.Solid, crosshairMarkerVisible: false }, idx)
           if (k === 0) {
             const lv = [...(out.levels ?? [])].sort((a, b) => a - b)
             lv.forEach((v, j) => sr.createPriceLine({
