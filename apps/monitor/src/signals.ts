@@ -5,7 +5,7 @@
 
 import type { Candle } from './api'
 import { atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
-import { detectFigures } from './figures'
+import { detectFigures, figureParams } from './figures'
 
 export interface ToolSignal {
   time: number                  // ouverture de la bougie du signal (le signal est connu à sa clôture)
@@ -148,22 +148,18 @@ export const SIGNAL_TOOLS: SignalToolDef[] = [
   },
   {
     id: 'figures', name: 'Figures chartistes', short: 'Figures',
-    description: 'Double sommet / double creux et triangles (symétrique, ascendant, descendant), signalés à la CASSURE '
-      + '(clôture au-delà de la ligne de cou ou du bord). Option : objectif = hauteur de la figure reportée, stop = au-delà de la figure.',
+    description: 'Figures de retournement (double sommet / creux, épaule-tête-épaule et inversée, biseaux, diamant) et de '
+      + 'continuation (triangles, rectangles, drapeaux / fanions, tasse avec anse), signalées à la CASSURE (clôture au-delà '
+      + 'de la ligne de cou ou du bord). Option : objectif = hauteur de la figure reportée, stop = au-delà de la figure. '
+      + 'L’indicateur « Figures chartistes (tracé) » les dessine.',
     params: [
-      onOff('double', 'Doubles sommets / creux'),
-      onOff('triangle', 'Triangles'),
-      { key: 'pivot', label: 'Sommets / creux : bougies de chaque côté', default: 3, min: 1, max: 20 },
-      { key: 'tol', label: 'Écart max entre les 2 sommets (× ATR)', default: 0.5, min: 0.1, max: 3, step: 0.1 },
-      { key: 'height', label: 'Hauteur minimum (× ATR)', default: 1.5, min: 0.5, max: 10, step: 0.1 },
-      { key: 'wait', label: 'Attente max de la cassure (bougies)', default: 20, min: 1, max: 200 },
-      { key: 'atr', label: 'ATR : période', default: 14, min: 2, max: 200 },
+      ...figureParams(),
       onOff('figTp', 'Objectif = hauteur de la figure'),
       onOff('figSl', 'Stop = au-delà de la figure'),
       ...exitParams(0, 0),
     ],
     color: { up: '#42a5f5', down: '#ffa726' },
-    note: 'Évaluation sur un an (3 paires, H4, 48 h) : légèrement positif (+0,4 ATR) mais dans la marge d\'erreur. Piste à confirmer sur un long historique.',
+    note: 'Évalué sur un an (3 paires, H4, 48 h) avec les doubles et les triangles seulement : légèrement positif (+0,4 ATR) mais dans la marge d\'erreur. Les autres figures ne sont pas encore évaluées.',
     detect: (b, p) => figures(b, p),
   },
 ]

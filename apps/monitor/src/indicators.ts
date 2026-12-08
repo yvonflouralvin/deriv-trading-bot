@@ -3,7 +3,7 @@
 // « overlay » : tracé sur le graphique des prix ; « pane » : panneau séparé sous le graphique.
 
 import type { Candle } from './api'
-import { detectFigures } from './figures'
+import { detectFigures, figureParams } from './figures'
 
 export interface IndicatorParam {
   key: string
@@ -335,24 +335,19 @@ export const INDICATORS: IndicatorDef[] = [
   },
   {
     id: 'figures', name: 'Figures chartistes (tracé)', short: 'Figures', placement: 'overlay',
-    description: 'Dessine sur le graphique les figures de l’outil de signaux « Figures » : double sommet / double creux '
-      + '(les deux sommets, le creux intermédiaire et la ligne de cou) et triangles (bords haut et bas). Une figure '
-      + 'n’apparaît qu’une fois confirmée par la clôture de cassure ; l’objectif (hauteur reportée) est tracé en pointillés.',
+    description: 'Dessine les figures de l’outil de signaux « Figures » : double sommet / creux, épaule-tête-épaule (et '
+      + 'inversée), biseaux, diamants, triangles, rectangles, drapeaux / fanions, tasse avec anse. Trait plein : contour '
+      + '(sommets, bord haut, mât) ; pointillés : ligne de cou / bord bas ; violet : objectif (hauteur reportée). Une figure '
+      + 'n’apparaît qu’une fois confirmée par la clôture de cassure. Bleu = cassure haussière, orange = baissière.',
     params: [
-      { key: 'double', label: 'Doubles sommets / creux (1 = oui)', default: 1, min: 0, max: 1 },
-      { key: 'triangle', label: 'Triangles (1 = oui)', default: 1, min: 0, max: 1 },
-      { key: 'pivot', label: 'Sommets / creux : bougies de chaque côté', default: 3, min: 1, max: 20 },
-      { key: 'tol', label: 'Écart max entre les 2 sommets (× ATR)', default: 0.5, min: 0.1, max: 3, step: 0.1 },
-      { key: 'height', label: 'Hauteur minimum (× ATR)', default: 1.5, min: 0.5, max: 10, step: 0.1 },
-      { key: 'wait', label: 'Attente max de la cassure (bougies)', default: 20, min: 1, max: 200 },
-      { key: 'atr', label: 'ATR : période', default: 14, min: 2, max: 200 },
+      ...figureParams(),
       { key: 'target', label: 'Objectif : longueur du trait (bougies, 0 = masqué)', default: 10, min: 0, max: 100 },
     ],
     colors: ['#42a5f5', '#ffa726', '#ab47bc'],
     compute: (b, p, c) => {
       // Une série ne peut porter qu'une valeur par instant : les figures sont réparties sur SLOTS « pistes » qui ne se
       // chevauchent pas dans le temps ; dans une piste, le segment qui relie deux figures est rendu transparent.
-      const SLOTS = 4, HIDE = '#00000000'
+      const SLOTS = 6, HIDE = '#00000000'
       const figs = detectFigures(b, p)
       const tl = Math.max(0, Math.round(p.target))
       const end: number[] = Array(SLOTS).fill(-1)
