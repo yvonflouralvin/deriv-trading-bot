@@ -4,6 +4,8 @@
 
 import type { Candle } from './api'
 import { detectFigures, figureParams } from './figures'
+import { aiResult } from './aiClient'
+import { AI_DEFAULTS } from './ai'
 
 export interface IndicatorParam {
   key: string
@@ -27,6 +29,7 @@ export interface IndicatorLine {
 export interface IndicatorOutput {
   lines: IndicatorLine[]
   levels?: number[]          // lignes horizontales de repère (ex. 30 / 70 du RSI)
+  precision?: number         // décimales affichées (sinon déduites des valeurs)
 }
 
 export interface IndicatorDef {
@@ -219,6 +222,26 @@ function line(name: string, color: string, bars: Candle[], vals: Num[]): Indicat
   return { name, color, kind: 'line', data: vals.flatMap((v, i) => (v == null || !Number.isFinite(v) ? [] : [{ time: bars[i].time, value: v }])) }
 }
 
+// ---- IA (réseau de neurones, voir ai.ts) ------------------------------------------
+/** Réglages communs à l'indicateur et à l'outil de signaux IA (mêmes réglages = même calcul, partagé). */
+export function aiParamDefs(): IndicatorParam[] {
+  const d = AI_DEFAULTS
+  return [
+    { key: 'h', label: 'Horizon : direction dans N bougies', default: d.h, min: 1, max: 100, step: 1 },
+    { key: 'n', label: 'Bougies en entrée', default: d.n, min: 3, max: 30, step: 1 },
+    { key: 'model', label: 'Modèle (0 = logistique, 1 / 2 / 3 = réseau à 1 / 2 / 3 couches)', default: d.model, min: 0, max: 3, step: 1 },
+    { key: 'ens', label: 'Réseaux moyennés', default: d.ens, min: 1, max: 9, step: 1 },
+    { key: 'train', label: 'Exemples avant la 1re prédiction', default: d.train, min: 100, max: 5000, step: 50 },
+    { key: 'retrain', label: 'Réapprendre toutes les N bougies', default: d.retrain, min: 5, max: 1000, step: 5 },
+    { key: 'mem', label: 'Mémoire : exemples max (0 = tous)', default: d.mem, min: 0, max: 20000, step: 100 },
+    { key: 'epochs', label: 'Passes d\'apprentissage', default: d.epochs, min: 1, max: 200, step: 1 },
+    { key: 'seuil', label: 'Seuil « confiant » (%)', default: d.seuil, min: 50, max: 95, step: 1 },
+  ]
+}
+export const aiParamsOf = (p: Record<string, number>) => Object.fromEntries(aiParamDefs().map((x) => [x.key, p[x.key] ?? x.default]))
+
+const pct = (v: number) => `${(100 * v).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} %`
+
 // ---- catalogue -----------------------------------------------------------------
 export const INDICATORS: IndicatorDef[] = [
   {
@@ -375,6 +398,37 @@ export const INDICATORS: IndicatorDef[] = [
         lines.push({ name: '', color: c[2], kind: 'line', data: t.target, hideLabel: true, dashed: true })
       })
       return { lines }
+    },
+  },
+  {
+    id: 'ia', name: 'IA : direction du marché (réseau de neurones)', short: 'IA', placement: 'pane',
+    description: 'Probabilité (0–100 %) que le prix soit plus haut dans N bougies, donnée par un réseau de neurones appris '
+      + 'sur l’historique chargé de cette paire et de cette unité de temps, sans jamais voir le futur (réappris régulièrement). '
+      + 'Vert au-dessus du seuil, rouge en dessous de 100 − seuil. La « justesse » de la légende est mesurée sur des '
+      + 'prédictions faites avant de connaître le résultat : 50 % = pas mieux qu’une pièce. Plus d’historique chargé = '
+      + 'plus d’exemples pour apprendre. Aide à l’analyse, pas une certitude.',
+    params: aiParamDefs(),
+    colors: ['#b388ff'],
+    compute: (b, p, c) => {
+      const q = aiParamsOf(p), closed = b.slice(0, -1)
+      const r = aiResult(closed, q)
+      const ln: IndicatorLine = { name: 'IA : apprentissage…', color: c[0], kind: 'line', width: 2, hideLabel: false, data: [] }
+      const lines = [ln]
+      if (r) {
+        const s = r.stats
+        const n = (v: number) => v.toLocaleString('fr-FR')
+        ln.name = s.known ? `IA ↑${q.h} · justesse ${pct(s.hits / s.known)} (${n(s.known)})`
+          + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${n(s.confKnown)})` : ' · jamais confiant') : `IA ↑${q.h}`
+        ln.data = r.prob.flatMap((v, i) => (v == null || i >= closed.length ? [] : [{
+          time: closed[i].time, value: 100 * v,
+          color: 100 * v >= q.seuil ? '#26a69a' : 100 * v <= 100 - q.seuil ? '#ef5350' : c[0],
+        }]))
+        // repère invisible : garde la zone seuil bas – seuil haut toujours visible dans le panneau
+        if (closed.length > 1) lines.push({ name: '', color: '#00000000', kind: 'line', hideLabel: true, data: [
+          { time: closed[0].time, value: 95 - q.seuil }, { time: closed[closed.length - 1].time, value: q.seuil + 5 }] })
+      }
+      if (lines.length < 2) lines.push({ name: '', color: '#00000000', kind: 'line', hideLabel: true, data: [] })
+      return { lines, levels: [100 - q.seuil, 50, q.seuil], precision: 1 }
     },
   },
   {
