@@ -38,6 +38,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from sim import SimBook
+from hedgebot import DEFAULTS as HEDGE_DEFAULTS, HedgeBots, cycle_json
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
@@ -77,6 +78,8 @@ class Hub:
             return
         if sim is not None:
             sim.on_tick(m["s"], m["q"], m["e"])
+        if bots is not None:
+            bots.on_tick(m)
         for ws, sub in list(self.clients.items()):
             if sub.get("symbol") != m["s"]:
                 continue
@@ -113,11 +116,12 @@ class Hub:
 hub = Hub()
 pool: asyncpg.Pool
 sim: SimBook | None = None
+bots: HedgeBots | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global pool, sim
+    global pool, sim, bots
     delay = 2
     while True:
         try:
@@ -135,6 +139,8 @@ async def lifespan(_app: FastAPI):
             await con.execute("SELECT pg_advisory_unlock(424242)")
     sim = SimBook(pool, hub.broadcast_symbol)
     await sim.start()
+    bots = HedgeBots(pool, sim, hub.broadcast_symbol)
+    await bots.reload()
     expirer = asyncio.create_task(sim.expire_loop())
     await hub.start()
     log.info("API prête")
@@ -881,3 +887,90 @@ async def sim_cancel_pending(oid: int):
     if out is None:
         raise HTTPException(404, "Ordre introuvable ou déjà exécuté / annulé")
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Robots « RSI/BOL + Hedging » sur compte simulé (voir hedgebot.py) — aucun ordre envoyé à Deriv
+# --------------------------------------------------------------------------- #
+class HedgeParams(BaseModel):
+    rsi: int = Field(HEDGE_DEFAULTS["rsi"], ge=2, le=200)
+    buy: float = Field(HEDGE_DEFAULTS["buy"], ge=0, le=100)
+    sell: float = Field(HEDGE_DEFAULTS["sell"], ge=0, le=100)
+    bb: int = Field(HEDGE_DEFAULTS["bb"], ge=2, le=500)
+    k: float = Field(HEDGE_DEFAULTS["k"], ge=0.5, le=5)
+    tp: float = Field(HEDGE_DEFAULTS["tp"], gt=0, le=1000)
+    trigger: float = Field(HEDGE_DEFAULTS["trigger"], gt=0, le=1000)
+    hedge_tp: float = Field(HEDGE_DEFAULTS["hedge_tp"], gt=0, le=1000)
+    rearm: float = Field(HEDGE_DEFAULTS["rearm"], ge=0, le=100)
+
+
+class HedgeBotIn(BaseModel):
+    name: str = Field("RSI/BOL + Hedging", min_length=1, max_length=60)
+    account_id: int
+    symbol: str = Field(min_length=1, max_length=40)
+    tf: int = Field(3600, ge=60, le=86400)
+    volume: float = Field(0.01, gt=0, le=100)
+    params: HedgeParams = HedgeParams()
+    enabled: bool = False
+
+
+class HedgeBotPatch(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=60)
+    volume: float | None = Field(None, gt=0, le=100)
+    params: HedgeParams | None = None
+    enabled: bool | None = None
+
+
+@app.get("/api/hedgebots", dependencies=[Depends(auth)])
+async def hedgebots_list(account_id: int | None = None):
+    async with pool.acquire() as con:
+        rows = await con.fetch("SELECT * FROM hedge_bots WHERE NOT archived AND ($1::int IS NULL OR account_id=$1) ORDER BY id",
+                               account_id)
+        return [await bots.describe(con, r) for r in rows]
+
+
+@app.post("/api/hedgebots", dependencies=[Depends(auth)], status_code=201)
+async def hedgebots_create(body: HedgeBotIn):
+    async with pool.acquire() as con:
+        if not await con.fetchval("SELECT 1 FROM sim_accounts WHERE id=$1", body.account_id):
+            raise HTTPException(400, "compte simulé introuvable")
+        bid = await con.fetchval("""INSERT INTO hedge_bots(name, account_id, symbol, tf, volume, params, enabled)
+                                    VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id""",
+                                 body.name, body.account_id, body.symbol, body.tf, body.volume,
+                                 json.dumps(body.params.model_dump()), body.enabled)
+    await bots.reload()
+    async with pool.acquire() as con:
+        return await bots.describe(con, await con.fetchrow("SELECT * FROM hedge_bots WHERE id=$1", bid))
+
+
+@app.patch("/api/hedgebots/{bid}", dependencies=[Depends(auth)])
+async def hedgebots_patch(bid: int, body: HedgeBotPatch):
+    async with pool.acquire() as con:
+        r = await con.fetchrow("""UPDATE hedge_bots SET name=coalesce($2, name), volume=coalesce($3, volume),
+                                  params=coalesce($4::jsonb, params), enabled=coalesce($5, enabled)
+                                  WHERE id=$1 AND NOT archived RETURNING *""",
+                               bid, body.name, body.volume, json.dumps(body.params.model_dump()) if body.params else None,
+                               body.enabled)
+        if not r:
+            raise HTTPException(404, "robot introuvable")
+    await bots.reload()
+    async with pool.acquire() as con:
+        return await bots.describe(con, r)
+
+
+@app.delete("/api/hedgebots/{bid}", dependencies=[Depends(auth)])
+async def hedgebots_archive(bid: int):
+    """Archive le robot (l'historique des cycles est conservé). Refusé tant qu'un cycle est ouvert."""
+    async with pool.acquire() as con:
+        if await con.fetchval("SELECT 1 FROM hedge_cycles WHERE bot_id=$1 AND status='open'", bid):
+            raise HTTPException(400, "un cycle est en cours : désactivez le robot et attendez la fin du cycle")
+        await con.execute("UPDATE hedge_bots SET archived=true, enabled=false WHERE id=$1", bid)
+    await bots.reload()
+    return {"ok": True}
+
+
+@app.get("/api/hedgebots/{bid}/cycles", dependencies=[Depends(auth)])
+async def hedgebots_cycles(bid: int, limit: int = Query(30, ge=1, le=500)):
+    async with pool.acquire() as con:
+        rows = await con.fetch("SELECT * FROM hedge_cycles WHERE bot_id=$1 ORDER BY id DESC LIMIT $2", bid, limit)
+    return [cycle_json(r) for r in rows]

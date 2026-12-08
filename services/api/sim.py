@@ -36,7 +36,8 @@ log = logging.getLogger("sim")
 ORDER_TYPES = {("buy", "limit"): "achat limite", ("buy", "stop"): "achat stop",
                ("sell", "limit"): "vente limite", ("sell", "stop"): "vente stop"}
 CLOSE_REASONS = {"manual": "clôture manuelle", "sl": "stop-loss", "tp": "take-profit",
-                 "stopout": "liquidation (marge insuffisante)", "reset": "réinitialisation du compte"}
+                 "stopout": "liquidation (marge insuffisante)", "reset": "réinitialisation du compte",
+                 "be": "hedge fermé à zéro", "cycle": "fin de cycle (robot)"}
 
 
 # --------------------------------------------------------------------------- #

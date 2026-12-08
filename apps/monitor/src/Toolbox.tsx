@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { Drawing, DrawingKind } from 'lightweight-charts-drawing'
 import { api, type Timeframe, type CommissionMode, type OrderType, type SimAccount, type SimLedger, type SimOrder, type SimPosition, type SimSettings } from './api'
+import HedgeBots from './HedgeBots'
 import NumberField from './NumberField'
 import type { ChartHandle } from './Chart'
 import { drawingTfs } from './drawingVis'
@@ -582,7 +583,7 @@ function TradingTab(p: Props) {
   const [accounts, setAccounts] = useState<SimAccount[]>([])
   const [acc, setAcc] = useState<SimAccount | null>(null)
   const [hist, setHist] = useState<{ positions: SimPosition[]; ledger: SimLedger[] } | null>(null)
-  const [view, setView] = useState<'ticket' | 'history' | 'settings' | 'new'>('ticket')
+  const [view, setView] = useState<'ticket' | 'history' | 'robots' | 'settings' | 'new'>('ticket')
   const [volume, setVolume] = useState(0.01)
   const [sl, setSl] = useState<number | null>(null)
   const [tp, setTp] = useState<number | null>(null)
@@ -712,6 +713,7 @@ function TradingTab(p: Props) {
       <div className="tabs sub">
         <button className={view === 'ticket' ? 'on' : ''} onClick={() => setView('ticket')}>Ordre & positions</button>
         <button className={view === 'history' ? 'on' : ''} onClick={() => setView('history')}>Historique</button>
+        <button className={view === 'robots' ? 'on' : ''} onClick={() => setView('robots')}>Robots</button>
         <button className={view === 'settings' ? 'on' : ''} onClick={() => setView('settings')}>Réglages</button>
       </div>
       {msg && <p className={msg.ok ? 'up small' : 'down small'}>{msg.text}</p>}
@@ -814,6 +816,8 @@ function TradingTab(p: Props) {
           </table>
         </>
       )}
+
+      {view === 'robots' && <HedgeBots accountId={acc.id} symbol={p.symbol} refresh={p.simSignal} />}
 
       {view === 'settings' && (
         <>

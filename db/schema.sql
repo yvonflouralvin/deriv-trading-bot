@@ -351,3 +351,40 @@ CREATE TABLE IF NOT EXISTS sim_orders (
 );
 CREATE INDEX IF NOT EXISTS sim_orders_pending ON sim_orders (symbol) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS sim_orders_account ON sim_orders (account_id, id DESC);
+
+-- Robots « RSI/BOL + Hedging » sur compte simulé (services/api/hedgebot.py) — aucun ordre envoyé à Deriv
+CREATE TABLE IF NOT EXISTS hedge_bots (
+    id          serial PRIMARY KEY,
+    name        text NOT NULL,
+    account_id  integer NOT NULL REFERENCES sim_accounts(id),
+    symbol      text NOT NULL,
+    tf          integer NOT NULL DEFAULT 3600,
+    volume      double precision NOT NULL CHECK (volume > 0),
+    params      jsonb NOT NULL DEFAULT '{}'::jsonb,
+    enabled     boolean NOT NULL DEFAULT false,
+    archived    boolean NOT NULL DEFAULT false,
+    last_error  text,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- un cycle = une position d'origine et ses hedges successifs, jusqu'à la fin du cycle
+CREATE TABLE IF NOT EXISTS hedge_cycles (
+    id           bigserial PRIMARY KEY,
+    bot_id       integer NOT NULL REFERENCES hedge_bots(id),
+    side         text NOT NULL CHECK (side IN ('buy', 'sell')),
+    status       text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+    signal_time  timestamptz,
+    detail       text,
+    origin_id    bigint NOT NULL,
+    hedge_id     bigint,                        -- hedge ouvert en ce moment
+    level        double precision,              -- niveau de (ré)ouverture du hedge
+    hedges_tp    integer NOT NULL DEFAULT 0,    -- hedges fermés à leur objectif
+    hedges_be    integer NOT NULL DEFAULT 0,    -- hedges fermés à zéro (retournement)
+    opened_at    timestamptz NOT NULL DEFAULT now(),
+    closed_at    timestamptz,
+    result       double precision,
+    close_reason text
+);
+CREATE INDEX IF NOT EXISTS hedge_cycles_bot ON hedge_cycles (bot_id, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS hedge_cycles_one_open ON hedge_cycles (bot_id) WHERE status = 'open';
+ALTER TABLE sim_positions ADD COLUMN IF NOT EXISTS cycle_id bigint;
+CREATE INDEX IF NOT EXISTS sim_positions_cycle ON sim_positions (cycle_id) WHERE cycle_id IS NOT NULL;

@@ -277,6 +277,12 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  hedgeBots: (account_id: number) => call<HedgeBot[]>(`/hedgebots?account_id=${account_id}`),
+  hedgeCreate: (b: HedgeBotIn) => call<HedgeBot>('/hedgebots', { method: 'POST', body: JSON.stringify(b) }),
+  hedgePatch: (id: number, b: Partial<Pick<HedgeBot, 'name' | 'volume' | 'enabled' | 'params'>>) =>
+    call<HedgeBot>(`/hedgebots/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  hedgeArchive: (id: number) => call<{ ok: boolean }>(`/hedgebots/${id}`, { method: 'DELETE' }),
+  hedgeCycles: (id: number, limit = 30) => call<HedgeCycle[]>(`/hedgebots/${id}/cycles?limit=${limit}`),
   simAccounts: () => call<SimAccount[]>('/sim/accounts'),
   simAccount: (id: number) => call<SimAccount>(`/sim/accounts/${id}`),
   simCreate: (b: SimSettings & { balance: number }) => call<SimAccount>('/sim/accounts', { method: 'POST', body: JSON.stringify(b) }),
@@ -413,6 +419,20 @@ export interface SimOrder {
   position_id: number | null
   reason: string | null
 }
+
+export interface HedgeParams { rsi: number; buy: number; sell: number; bb: number; k: number; tp: number; trigger: number; hedge_tp: number; rearm: number }
+export interface HedgeCycle {
+  id: number; side: 'buy' | 'sell'; status: 'open' | 'closed'; detail: string | null; origin_id: number; hedge_id: number | null
+  hedges_tp: number; hedges_be: number; level: number | null; signal_time: number | null; opened_at: number; closed_at: number | null
+  result: number | null; close_reason: string | null
+  total?: number; open_positions?: number
+}
+export interface HedgeBot {
+  id: number; name: string; account_id: number; symbol: string; tf: number; volume: number; enabled: boolean; last_error: string | null
+  created_at: number; params: HedgeParams; cycle: HedgeCycle | null
+  stats: { n: number; wins: number; total: number; worst: number; hedges: number }
+}
+export type HedgeBotIn = { account_id: number; symbol: string; tf: number; volume: number; params: HedgeParams; enabled: boolean; name?: string }
 
 export interface SimLedger { id: number; ts: number; kind: string; amount: number; balance: number; note: string | null; position_id: number | null }
 
