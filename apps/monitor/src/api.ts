@@ -276,6 +276,16 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** IA calculée par le moteur (GET /ai/predictions) */
+export interface AiServer {
+  id: number | null
+  status: 'pending' | 'training' | 'ready' | 'waiting' | 'error' | 'refused'
+  error: string | null
+  model?: string
+  last_trained?: number | null
+  predictions: [number, number][]
+}
+
 export const api = {
   news: (q: { symbol?: string; currencies?: string; impact?: NewsImpact; start?: number; end?: number }) =>
     call<NewsList>(`/news?${new URLSearchParams(Object.entries(q).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)])).toString()}`),
@@ -317,6 +327,8 @@ export const api = {
       `/candles?symbol=${encodeURIComponent(symbol)}&tf=${tf}&limit=${limit}` +
         (before ? `&before=${before}` : ''),
     ),
+  aiPredictions: (q: Record<string, string | number>) =>
+    call<AiServer>(`/ai/predictions?${new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]))}`),
   drawings: (symbol: string) => call<unknown[]>(`/drawings/${encodeURIComponent(symbol)}`),
   saveDrawings: (symbol: string, json: string) =>
     call(`/drawings/${encodeURIComponent(symbol)}`, { method: 'PUT', body: json }),

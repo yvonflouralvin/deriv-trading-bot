@@ -27,10 +27,11 @@ export interface AiParams {
   seuil: number      // seuil « confiant » en % (ex. 60 → > 60 % ou < 40 %)
   balance: number    // 1 = hausses et baisses pèsent autant à l'apprentissage (neutralise la tendance de fond)
   extra: number      // 1 = entrées en plus : MACD, Bollinger, jour de la semaine
+  source: number     // 0 = calcul par le moteur (serveur), 1 = dans le navigateur
   l2?: number        // régularisation (interne)
 }
 
-export const AI_DEFAULTS: AiParams = { h: 6, n: 10, model: 1, train: 300, retrain: 100, ens: 3, mem: 20000, hist: 20000, epochs: 10, seuil: 60, balance: 1, extra: 0 }
+export const AI_DEFAULTS: AiParams = { h: 6, n: 10, model: 1, train: 300, retrain: 100, ens: 3, mem: 20000, hist: 20000, epochs: 10, seuil: 60, balance: 1, extra: 0, source: 0 }
 
 /** Types de réseau proposés (valeur du paramètre « model ») */
 export const MODEL_NAMES = ['Logistique', 'Dense 16', 'Dense 32-16', 'Dense 64-32-16', 'CNN 1D', 'LSTM']
@@ -59,7 +60,29 @@ export interface AiStats {
   dnHits: number         // baisses réelles annoncées comme baisses
 }
 
-export interface AiResult { prob: (number | null)[]; stats: AiStats; models: number }
+export interface AiResult {
+  prob: (number | null)[]
+  stats: AiStats
+  models: number
+  status?: string        // calcul serveur pas encore prêt (ou en erreur) : message à afficher
+  server?: boolean       // probabilités calculées par le moteur
+}
+
+/** Statistiques de justesse de probabilités déjà calculées (prob[i] correspond à bars[i]). */
+export function statsOf(b: AiBar[], prob: (number | null)[], h: number, seuil: number): AiStats {
+  const st: AiStats = { known: 0, hits: 0, confKnown: 0, confHits: 0, upRate: 0, upHits: 0, dnHits: 0 }
+  let ups = 0
+  for (let i = 0; i < b.length && i < prob.length; i++) {
+    const v = prob[i]
+    if (v == null || i + h >= b.length || b[i + h].close === b[i].close) continue
+    const up = b[i + h].close > b[i].close
+    st.known++; ups += up ? 1 : 0
+    if ((v > 0.5) === up) { st.hits++; if (up) st.upHits++; else st.dnHits++ }
+    if (Math.abs(v - 0.5) * 100 >= seuil - 50) { st.confKnown++; if ((v > 0.5) === up) st.confHits++ }
+  }
+  st.upRate = st.known ? ups / st.known : 0
+  return st
+}
 
 // ---- caractéristiques ----------------------------------------------------------------------------
 type Num = number | null

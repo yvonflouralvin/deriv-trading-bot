@@ -1,0 +1,174 @@
+"""
+Service IA du moteur : pour chaque configuration active de ai_models (créée à la demande par le Monitor),
+calcule les probabilités « direction du marché » sur les bougies clôturées et les enregistre dans ai_predictions.
+
+- Première fois (ou si le calcul a changé de VERSION) : walk-forward sur les BACKFILL dernières bougies, appris sur
+  l'historique qui précède (jusqu'à `mem` exemples).
+- Ensuite : à chaque nouvelle bougie clôturée, une prédiction ; réapprentissage toutes les `retrain` bougies.
+- Les calculs tournent dans des PROCESSUS séparés (2) : le trading (paper / démo) du moteur n'est jamais ralenti, et
+  chaque configuration est une tâche indépendante (un premier calcul long, jusqu'à ~5 min pour un LSTM, ne bloque pas
+  les mises à jour des autres).
+- Les réseaux appris sont sauvegardés en base (ai_models.state) : un redémarrage du moteur reprend sans réapprendre.
+- Une configuration non consultée depuis IDLE_DAYS jours est mise en pause (enabled = false).
+"""
+
+import asyncio
+import json
+import logging
+import multiprocessing as mp
+import os
+import pickle
+import time
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timezone
+
+import asyncpg
+import numpy as np
+
+from . import nets
+
+log = logging.getLogger("ai")
+
+MAX_ACTIVE = int(os.getenv("AI_MAX_MODELS", "20"))
+BACKFILL = 2000          # bougies passées couvertes à la création d'une configuration
+IDLE_DAYS = 7
+CYCLE_S = 15
+
+
+def _ts(epoch: int) -> datetime:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc)
+
+
+def _job(arrays, q, start, state):
+    """Exécuté dans le processus de calcul."""
+    t, o, h, l, c = arrays
+    t0 = time.monotonic()
+    prob, st = nets.run(t, o, h, l, c, q, start, state)
+    return prob[start:], st, time.monotonic() - t0
+
+
+class AiService:
+    def __init__(self, pool: asyncpg.Pool):
+        self.pool = pool
+        self.wake = asyncio.Event()
+        self.states: dict[int, tuple[int, nets.State]] = {}     # id → (version, réseaux en mémoire)
+        self.executor = ProcessPoolExecutor(2, mp_context=mp.get_context("spawn"))
+        self.running: set[int] = set()                         # configurations en cours de calcul
+        self.saved: set[int] = set()                           # réseaux à jour en base
+
+    def shutdown(self):
+        self.executor.shutdown(wait=False, cancel_futures=True)
+
+    def notify(self, *_):
+        self.wake.set()
+
+    async def loop(self):
+        while True:
+            try:
+                await self.cycle()
+            except Exception:  # noqa: BLE001
+                log.exception("Cycle IA")
+            try:
+                await asyncio.wait_for(self.wake.wait(), CYCLE_S)
+            except TimeoutError:
+                pass
+            self.wake.clear()
+
+    async def cycle(self):
+        async with self.pool.acquire() as con:
+            paused = await con.fetch("""UPDATE ai_models SET enabled = false
+                WHERE enabled AND last_requested < now() - make_interval(days => $1) RETURNING id""", IDLE_DAYS)
+            for r in paused:
+                self.states.pop(r["id"], None)
+                log.info("IA : configuration %s mise en pause (non consultée depuis %d jours)", r["id"], IDLE_DAYS)
+            rows = await con.fetch("""SELECT id, symbol, tf, params, version, status, last_trained FROM ai_models
+                                     WHERE enabled ORDER BY last_requested DESC LIMIT $1""", MAX_ACTIVE)
+        for r in rows:
+            if r["id"] not in self.running:
+                self.running.add(r["id"])
+                asyncio.create_task(self.guarded(r))
+
+    async def guarded(self, r):
+        try:
+            await self.update(r)
+        except Exception as e:  # noqa: BLE001
+            log.exception("IA : configuration %s en erreur", r["id"])
+            async with self.pool.acquire() as con:
+                await con.execute("UPDATE ai_models SET status='error', error=$2 WHERE id=$1", r["id"], str(e)[:500])
+        finally:
+            self.running.discard(r["id"])
+
+    async def update(self, r):
+        mid, symbol, tf = r["id"], r["symbol"], r["tf"]
+        q = nets.normalize(json.loads(r["params"]) if isinstance(r["params"], str) else dict(r["params"]))
+        full = r["version"] != nets.VERSION
+        now = int(time.time())
+        async with self.pool.acquire() as con:
+            last = None if full else await con.fetchval(
+                "SELECT extract(epoch FROM max(ts))::bigint FROM ai_predictions WHERE model_id=$1", mid)
+            full = full or last is None
+            newest = await con.fetchval("""
+                SELECT extract(epoch FROM max(ts))::bigint FROM candles
+                WHERE symbol=$1 AND tf=$2 AND ts + make_interval(secs => $2) <= to_timestamp($3)
+                  AND (extract(epoch FROM ts)::bigint % tf) = 0""", symbol, tf, now)
+            if newest is None or (not full and newest <= last):
+                return
+            if full:
+                await con.execute("UPDATE ai_models SET status='training', error=NULL WHERE id=$1", mid)
+            # historique d'apprentissage + marge de calcul des entrées (MM50, ATR) + bougies à prédire
+            todo = BACKFILL if full else max(1, (newest - last) // tf + 1)
+            need = q["mem"] + q["h"] + 120 + todo
+            rows = await con.fetch("""
+                SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
+                WHERE symbol=$1 AND tf=$2 AND ts + make_interval(secs => $2) <= to_timestamp($3)
+                  AND (extract(epoch FROM ts)::bigint % tf) = 0
+                ORDER BY ts DESC LIMIT $4""", symbol, tf, now, need)
+        rows.reverse()
+        if len(rows) < 500:
+            async with self.pool.acquire() as con:
+                await con.execute("UPDATE ai_models SET status='waiting', error=$2 WHERE id=$1", mid,
+                                  f"pas assez de bougies ({len(rows)}, il en faut au moins 500)")
+            return
+        arr = [np.array([x[k] for x in rows], dtype=float) for k in ("t", "open", "high", "low", "close")]
+        t = arr[0]
+        if full:
+            start = max(0, len(rows) - BACKFILL)
+            state = None
+        else:
+            start = int(np.searchsorted(t, last, side="right"))
+            mem = self.states.get(mid)
+            state = mem[1] if mem and mem[0] == nets.VERSION else None
+            blob = None
+            if state is None:
+                async with self.pool.acquire() as con:
+                    blob = await con.fetchval("SELECT state FROM ai_models WHERE id=$1", mid)
+            if blob is not None:
+                try:
+                    state = pickle.loads(blob)               # réseaux sauvegardés (données du moteur lui-même)
+                    self.saved.add(mid)
+                except Exception:  # noqa: BLE001
+                    log.warning("IA %s : réseaux sauvegardés illisibles, réapprentissage", mid)
+        if start >= len(rows):
+            return
+        loop = asyncio.get_running_loop()
+        prob, st, secs = await loop.run_in_executor(self.executor, _job, arr, q, start, state)
+        saved = None
+        if st is not None:
+            self.states[mid] = (nets.VERSION, st)
+            if st is not state or mid not in self.saved:          # réappris (ou jamais sauvegardé) : on sauvegarde
+                saved = pickle.dumps(nets.State([nets.clone(n) for n in st.nets], st.kt))
+        recs = [(mid, _ts(int(t[start + k])), float(p)) for k, p in enumerate(prob) if p is not None]
+        async with self.pool.acquire() as con:
+            async with con.transaction():
+                if recs:
+                    await con.executemany("""INSERT INTO ai_predictions(model_id, ts, prob) VALUES($1, $2, $3)
+                        ON CONFLICT (model_id, ts) DO UPDATE SET prob = EXCLUDED.prob""", recs)
+                await con.execute("""UPDATE ai_models SET status=$2, error=$3, version=$4, last_trained=now(),
+                                     state = coalesce($5, state) WHERE id=$1""", mid, "ready" if recs or not full else "waiting",
+                                  None if recs or not full else "aucune prédiction possible (historique trop court ?)",
+                                  nets.VERSION, saved)
+        if saved is not None:
+            self.saved.add(mid)
+        if full:
+            log.info("IA %s %s %ss (%s, h=%d) : %d probabilités calculées en %.0f s", mid, symbol, tf,
+                     nets.MODEL_NAMES[q["model"]], q["h"], len(recs), secs)

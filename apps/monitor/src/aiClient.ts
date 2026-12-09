@@ -6,7 +6,7 @@
 // de la même paire / UT (les réseaux apprennent mieux sur beaucoup d'exemples). Elles servent seulement à apprendre ;
 // les prédictions et la justesse portent sur les bougies affichées.
 
-import type { AiBar, AiParams, AiResult } from './ai'
+import { statsOf, type AiBar, type AiParams, type AiResult } from './ai'
 import { api, type Candle } from './api'
 
 export const AI_READY_EVENT = 'ia-pret'
@@ -78,9 +78,49 @@ function getWorker(): Worker | null {
 
 const plain = (x: AiBar): AiBar => ({ time: x.time, open: x.open, high: x.high, low: x.low, close: x.close })
 
-/** Probabilités IA pour ces bougies CLÔTURÉES du graphique (voir ai.ts) ; prob[i] correspond à bars[i]. */
+// ---- calcul par le moteur (serveur) ----------------------------------------------------------------
+// Les réglages qui changent l'apprentissage sont envoyés à l'API, qui crée la configuration si besoin ;
+// le moteur enregistre une probabilité par bougie clôturée. On ne redemande que ce qui manque.
+const SERVER_KEYS = ['model', 'h', 'n', 'balance', 'extra', 'ens', 'epochs', 'retrain', 'mem'] as const
+const STATUS_TEXT: Record<string, string> = {
+  pending: 'en attente du moteur…', training: 'apprentissage sur le serveur…',
+}
+interface Srv { preds: Map<number, number>; status: string; error: string | null; at: number; busy: boolean; from: number; lastT: number }
+const srv = new Map<string, Srv>()
+
+function serverResult(bars: AiBar[], params: Partial<AiParams>): AiResult | null {
+  const { symbol, tf } = ctx
+  if (!symbol || !tf) return null
+  const q: Record<string, number> = {}
+  for (const k of SERVER_KEYS) if (params[k] != null) q[k] = params[k] as number
+  const key = JSON.stringify([symbol, tf, q])
+  let e = srv.get(key)
+  if (!e) { e = { preds: new Map(), status: 'pending', error: null, at: 0, busy: false, from: Infinity, lastT: 0 }; srv.set(key, e) }
+  const first = bars[0].time, last = bars[bars.length - 1].time
+  const stale = e.status !== 'ready' || last > e.lastT || first < e.from
+  if (!e.busy && stale && Date.now() - e.at > (e.at === 0 ? 0 : 15000)) {
+    const st = e
+    st.busy = true; st.at = Date.now()
+    // tout depuis la 1re bougie affichée la première fois (ou si l'on a remonté le temps), sinon seulement la suite
+    const start = first < st.from || st.status !== 'ready' ? first : st.lastT + 1
+    api.aiPredictions({ symbol, tf, ...q, start }).then((r) => {
+      for (const [t, p] of r.predictions) { st.preds.set(t, p); if (t > st.lastT) st.lastT = t }
+      if (start === first) st.from = Math.min(st.from, first)
+      st.status = r.status; st.error = r.error
+    }).catch((err) => { st.status = 'error'; st.error = String(err) })
+      .finally(() => { st.busy = false; ready() })
+  }
+  const prob = bars.map((x) => e.preds.get(x.time) ?? null)
+  const status = e.status === 'ready' ? undefined
+    : STATUS_TEXT[e.status] ?? (e.error ? `erreur : ${e.error}` : e.status)
+  return { prob, stats: statsOf(bars, prob, params.h ?? 6, params.seuil ?? 60), models: 0, status, server: true }
+}
+
+/** Probabilités IA pour ces bougies CLÔTURÉES du graphique (voir ai.ts) ; prob[i] correspond à bars[i].
+ *  Calculées par le moteur (source = 0, par défaut) ou dans le navigateur (source = 1). */
 export function aiResult(bars: AiBar[], params: Partial<AiParams>): AiResult | null {
   if (bars.length < 60) return null
+  if ((params.source ?? 0) < 1) return serverResult(bars, params)
   const f = bars[0], l = bars[bars.length - 1], { symbol, tf } = ctx
   // le seuil ne change pas l'apprentissage, mais il change la « justesse confiante » : il fait partie de la clé
   const series = JSON.stringify([symbol, tf, params, f.time, f.close, bars[1].close])
