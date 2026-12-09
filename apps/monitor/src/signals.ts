@@ -5,7 +5,7 @@
 
 import type { Candle } from './api'
 import { aiModelName, aiParamDefs, aiParamsOf, aiServerParamDefs, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
-import { aiResult } from './aiClient'
+import { aiContext, aiResult, aiServerSeries, closedCandles } from './aiClient'
 import { detectFigures, figureParams } from './figures'
 
 export interface ToolSignal {
@@ -16,6 +16,7 @@ export interface ToolSignal {
   label?: string                // nom court du motif (ex. « Avalement ») ; sinon le nom de l'outil
   exit?: { time: number; price: number; pips: number; kind: 'tp' | 'sl' }
   open?: boolean                // trade encore en cours sur la dernière bougie
+  mark?: boolean                // repère seulement (ex. signal de l'UT supérieure recherché) : ni trade ni bilan
 }
 
 export interface SignalStats {
@@ -42,7 +43,7 @@ export interface SignalToolDef {
   detect: (bars: Candle[], p: Record<string, number>, pip: number) => RawSignal[]
 }
 
-export interface RawSignal { i: number; side: 'up' | 'down'; detail: string; label?: string; target?: number; stop?: number }
+export interface RawSignal { i: number; side: 'up' | 'down'; detail: string; label?: string; target?: number; stop?: number; mark?: boolean }
 
 export interface SignalInstance {
   uid: string
@@ -248,6 +249,154 @@ SIGNAL_TOOLS.push({
   detect: (b, p, pip) => aiReversal(b, p, pip),
 })
 
+
+// ---- IA de direction sur une grande UT (H4 par défaut) + signaux RSI/BOL, Bougies, Figures sur l'UT du graphique ------
+// Ne garde que les signaux de l'UT du graphique (ex. M5) qui vont dans le sens d'une direction IA FORTE sur la grande UT :
+// probabilité de hausse ≥ seuil (achats seulement) ou ≤ 100 − seuil (ventes seulement), lue sur la dernière bougie de la
+// grande UT CLÔTURÉE au moment où la bougie du signal se clôture (aucune donnée future).
+const BIG_TFS = [3600, 14400, 86400], BIG_NAMES = ['H1', 'H4', 'D1']
+const SUB_TOOLS: [string, string][] = [['useRsi', 'rsi-bol'], ['useBougies', 'bougies'], ['useFig', 'figures']]
+function aiTrend(b: Candle[], p: Record<string, number>, pip: number): RawSignal[] {
+  if (b.length < 3) return []
+  const big = BIG_TFS[Math.round(p.iatf)] ?? 14400, bigName = BIG_NAMES[Math.round(p.iatf)] ?? 'H4'
+  const steps = b.slice(-6).map((x, i, a) => (i ? x.time - a[i - 1].time : Infinity))
+  const tf = Math.min(...steps) || 60
+  const q = { ...aiParamsOf(p), source: 0 }
+  const s = aiServerSeries(aiContext().symbol, big, q, b[0].time - 2 * big)
+  if (!s || !s.times.length) return []
+  const hi = p.seuil / 100, lo = 1 - hi
+  const raw: (RawSignal & { src: string })[] = []
+  for (const [k, id] of SUB_TOOLS) {
+    if (!p[k]) continue
+    const d = SIGNAL_TOOLS.find((x) => x.id === id)!
+    for (const r of d.detect(b, p, pip)) raw.push({ ...r, src: d.short })
+  }
+  raw.sort((x, y) => x.i - y.i)
+  const out: RawSignal[] = [], seen = new Set<string>()
+  for (const r of raw) {
+    // dernière bougie de la grande UT clôturée à la clôture de la bougie du signal
+    const close = b[r.i].time + tf
+    let a = 0, z = s.times.length - 1, k = -1
+    while (a <= z) { const m = (a + z) >> 1; if (s.times[m] + big <= close) { k = m; a = m + 1 } else z = m - 1 }
+    if (k < 0) continue
+    const v = s.preds.get(s.times[k])!
+    const strong = v >= hi ? 'up' : v <= lo ? 'down' : null
+    if (strong !== r.side) continue
+    const key = `${r.i}|${r.side}`
+    if (seen.has(key)) continue                     // plusieurs outils sur la même bougie : un seul signal
+    seen.add(key)
+    out.push({ i: r.i, side: r.side, label: `${r.label ?? r.src} · ${bigName}`,
+               detail: `${r.src} : ${r.detail} · IA ${bigName} ${aiModelName(q)} : ${fr(100 * (r.side === 'up' ? v : 1 - v), 1)} % de ${r.side === 'up' ? 'hausse' : 'baisse'} dans ${p.h} bougies ${bigName}` })
+  }
+  return out
+}
+{
+  const seenKeys = new Set<string>()
+  const uniq = (l: IndicatorParam[]) => l.filter((x) => (seenKeys.has(x.key) ? false : (seenKeys.add(x.key), true)))
+  const sub = (id: string) => SIGNAL_TOOLS.find((x) => x.id === id)!.params.filter((x) => !['tp', 'sl', 'one', 'cost', 'figTp', 'figSl'].includes(x.key))
+  SIGNAL_TOOLS.push({
+    id: 'ia-trend', name: 'IA grande UT + signaux (RSI/BOL, Bougies, Figures)', short: 'IA H4 + signaux',
+    description: 'Une IA de direction calculée sur une grande unité de temps (H4 par défaut) donne le sens fort ; seuls les signaux '
+      + 'RSI/BOL, Bougies et Figures de l’unité de temps du graphique (ex. M5) qui vont DANS CE SENS sont dessinés : achats '
+      + 'quand la probabilité de hausse H4 est au-dessus du seuil, ventes quand elle est en dessous de 100 − seuil. La probabilité '
+      + 'H4 utilisée est celle de la dernière bougie H4 clôturée (aucune donnée future). Calcul IA par le moteur (serveur).',
+    params: uniq([
+      { key: 'iatf', label: 'UT de l’IA de direction', default: 1, min: 0, max: 2, step: 1, options: BIG_NAMES },
+      { key: 'seuil', label: 'Direction forte : probabilité minimum (%)', default: 55, min: 50, max: 99, step: 1 },
+      onOff('useRsi', 'Signaux RSI/BOL'), onOff('useBougies', 'Signaux Bougies'), onOff('useFig', 'Signaux Figures'),
+      ...aiServerParamDefs().filter((x) => x.key !== 'seuil').map((x) => (x.key === 'h' ? { ...x, label: 'IA : horizon (bougies de la grande UT)' } : x)),
+      ...sub('rsi-bol'), ...sub('bougies'), ...sub('figures'),
+      ...exitParams(10, 20),
+    ]),
+    color: { up: '#29b6f6', down: '#ff7043' },
+    note: 'Outil nouveau (déc. 2026), non évalué : regardez le bilan. L’IA H4 par défaut (Dense 16) dépasse rarement 55 % : '
+      + 'baissez le seuil (ex. 52 %) ou changez de réseau / horizon pour avoir des signaux.',
+    detect: (b, p, pip) => aiTrend(b, p, pip),
+  })
+}
+
+
+// ---- Signal de l'UT supérieure (Figure / Bougie) confirmé par un signal de l'UT du graphique ----------------------
+// Sur l'UT supérieure (H1 ou H4), le DERNIER signal Figures / Bougies clôturé donne le sens recherché (repère carré sur
+// le graphique, à la clôture de la bougie supérieure). Sur l'UT du graphique (M1, M5, M15…), un signal RSI/BOL, Figures
+// ou Bougies dans ce même sens est tracé. Aucune donnée future : le signal supérieur n'est utilisé qu'après la clôture
+// de sa bougie.
+const UP_TFS = [3600, 14400], UP_NAMES = ['H1', 'H4']
+function confirmTool(b: Candle[], p: Record<string, number>, pip: number): RawSignal[] {
+  if (b.length < 3) return []
+  const big = UP_TFS[Math.round(p.uptf)] ?? 14400, bigName = UP_NAMES[Math.round(p.uptf)] ?? 'H4'
+  const steps = b.slice(-6).map((x, i, a) => (i ? x.time - a[i - 1].time : Infinity))
+  const tf = Math.min(...steps) || 60
+  if (tf >= big) return []                          // l'UT du graphique doit être plus petite
+  const hb = closedCandles(aiContext().symbol, big)
+  if (!hb || hb.length < 30) return []
+  // signaux de l'UT supérieure (connus à la clôture de leur bougie)
+  const ups: { known: number; side: 'up' | 'down'; label: string; detail: string }[] = []
+  const bigTools: [string, string][] = [['upFig', 'figures'], ['upBougies', 'bougies']]
+  for (const [k, id] of bigTools) {
+    if (!p[k]) continue
+    const d = SIGNAL_TOOLS.find((x) => x.id === id)!
+    for (const r of d.detect(hb, p, pip)) ups.push({ known: hb[r.i].time + big, side: r.side, label: `${r.label ?? d.short} ${bigName}`, detail: r.detail })
+  }
+  ups.sort((x, y) => x.known - y.known)
+  if (!ups.length) return []
+  // signaux de l'UT du graphique
+  const raw: (RawSignal & { src: string })[] = []
+  for (const [k, id] of SUB_TOOLS) {
+    if (!p[k]) continue
+    const d = SIGNAL_TOOLS.find((x) => x.id === id)!
+    for (const r of d.detect(b, p, pip)) raw.push({ ...r, src: d.short })
+  }
+  raw.sort((x, y) => x.i - y.i)
+  const out: RawSignal[] = []
+  // repères : chaque signal supérieur, sur la 1re bougie du graphique qui commence à sa clôture
+  for (const u of ups) {
+    if (u.known < b[0].time || u.known > b[b.length - 1].time) continue
+    let a = 0, z = b.length - 1
+    while (a < z) { const m = (a + z) >> 1; if (b[m].time >= u.known) z = m; else a = m + 1 }
+    out.push({ i: a, side: u.side, mark: true, label: `🎯 ${u.label}`, detail: `Signal recherché (${bigName}) : ${u.detail}` })
+  }
+  const seen = new Set<string>()
+  const life = p.life > 0 ? p.life * big : Infinity
+  for (const r of raw) {
+    const close = b[r.i].time + tf
+    let a = 0, z = ups.length - 1, k = -1
+    while (a <= z) { const m = (a + z) >> 1; if (ups[m].known <= close) { k = m; a = m + 1 } else z = m - 1 }
+    if (k < 0) continue
+    const u = ups[k]
+    if (u.side !== r.side || close - u.known > life) continue
+    const key = `${r.i}|${r.side}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ i: r.i, side: r.side, label: `${r.label ?? r.src} ✓ ${bigName}`,
+               detail: `${r.src} : ${r.detail} · dans le sens du dernier signal ${bigName} : ${u.label} (${u.detail})` })
+  }
+  return out.sort((x, y) => x.i - y.i)
+}
+{
+  const seenKeys = new Set<string>()
+  const uniq = (l: IndicatorParam[]) => l.filter((x) => (seenKeys.has(x.key) ? false : (seenKeys.add(x.key), true)))
+  const sub = (id: string) => SIGNAL_TOOLS.find((x) => x.id === id)!.params.filter((x) => !['tp', 'sl', 'one', 'cost', 'figTp', 'figSl'].includes(x.key))
+  SIGNAL_TOOLS.push({
+    id: 'confirm', name: 'Signal UT supérieure + confirmation (UT du graphique)', short: 'Sup. + confirmation',
+    description: 'Sur l’unité de temps supérieure choisie (H1 ou H4), le DERNIER signal Figures ou Bougies (bougie clôturée) donne le '
+      + 'sens recherché ; il est marqué d’un repère 🎯 sur le graphique. Sur l’unité de temps du graphique (passez en M1, M5 ou M15), '
+      + 'seuls les signaux RSI/BOL, Figures ou Bougies dans ce même sens sont tracés. Option : durée de validité du signal supérieur. '
+      + 'Les réglages de chaque outil (RSI, figures, bougies) s’appliquent aux deux unités de temps.',
+    params: uniq([
+      { key: 'uptf', label: 'UT supérieure', default: 1, min: 0, max: 1, step: 1, options: UP_NAMES },
+      onOff('upFig', 'UT supérieure : signaux Figures'), onOff('upBougies', 'UT supérieure : signaux Bougies'),
+      { key: 'life', label: 'Validité du signal supérieur (bougies supérieures, 0 = jusqu’au suivant)', default: 0, min: 0, max: 500, step: 1 },
+      onOff('useRsi', 'UT du graphique : signaux RSI/BOL'), onOff('useBougies', 'UT du graphique : signaux Bougies'), onOff('useFig', 'UT du graphique : signaux Figures'),
+      ...sub('rsi-bol'), ...sub('bougies'), ...sub('figures'),
+      ...exitParams(10, 20),
+    ]),
+    color: { up: '#26c6da', down: '#ffa726' },
+    note: 'Outil nouveau (déc. 2026), non évalué : regardez le bilan des trades.',
+    detect: (b, p, pip) => confirmTool(b, p, pip),
+  })
+}
+
 export const signalToolDef = (id: string) => SIGNAL_TOOLS.find((d) => d.id === id)
 
 export function newSignalTool(id: string): SignalInstance {
@@ -266,6 +415,14 @@ export function signalToolLabel(s: SignalInstance): string {
     return `${d.short} (${on.length ? on.join(', ') : 'aucun motif'})`
   }
   if (d.id === 'ia') return `${d.short} (${aiModelName(q)} · ↑ ${q.h} bougies · seuil ${q.seuil} %)`
+  if (d.id === 'confirm') {
+    const up = [q.upFig && 'figures', q.upBougies && 'bougies'].filter(Boolean), lo = [q.useRsi && 'RSI/BOL', q.useBougies && 'bougies', q.useFig && 'figures'].filter(Boolean)
+    return `${d.short} (${UP_NAMES[Math.round(q.uptf)] ?? 'H4'} : ${up.join(', ') || 'rien'} → ${lo.join(', ') || 'rien'})`
+  }
+  if (d.id === 'ia-trend') {
+    const on = [q.useRsi && 'RSI/BOL', q.useBougies && 'bougies', q.useFig && 'figures'].filter(Boolean)
+    return `${d.short.replace('H4', BIG_NAMES[Math.round(q.iatf)] ?? 'H4')} (${aiModelName(q)} · seuil ${q.seuil} % · ${on.join(', ') || 'aucun signal'})`
+  }
   if (d.id === 'ia-rev') return `${d.short} (${aiModelName(q)} · +${q.pips} pips en ≤ ${q.h} bougies · seuil ${q.seuil} %${q.rev ? ' · retournements' : ''})`
   if (d.id === 'figures') {
     const on = [q.double && 'doubles', q.triangle && 'triangles'].filter(Boolean)
@@ -292,6 +449,11 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
   const st: SignalStats = { signals: 0, trades: 0, wins: 0, losses: 0, open: 0, grossPips: 0, netPips: 0 }
   let busyUntil = -1
   for (const r of raw) {
+    if (r.mark) {                                   // repère : affiché, sans trade
+      const x = closed[r.i]
+      if (x) list.push({ time: x.time, side: r.side, price: x.close, detail: r.detail, label: r.label, mark: true })
+      continue
+    }
     if (one && r.i <= busyUntil) continue
     const x = closed[r.i], sign = r.side === 'up' ? 1 : -1, entry = x.close
     const sig: ToolSignal = { time: x.time, side: r.side, price: entry, detail: r.detail, label: r.label }
@@ -324,6 +486,6 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
     }
     list.push(sig)
   }
-  st.signals = list.length
+  st.signals = list.filter((x) => !x.mark).length
   return { uid: s.uid, label: signalToolLabel(s), tf, bars: closed.length, list, stats: st }
 }

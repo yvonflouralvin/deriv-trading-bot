@@ -19,6 +19,54 @@ let worker: Worker | null = null
 // paire et UT du graphique (les indicateurs ne reçoivent que les bougies)
 let ctx = { symbol: '', tf: 0 }
 export function setAiContext(symbol: string, tf: number) { ctx = { symbol, tf } }
+export const aiContext = () => ctx
+
+// ---- bougies d'une AUTRE unité de temps (ex. H4 lue depuis un graphique M5), CLÔTURÉES seulement ----------------
+// Les 500 dernières, rechargées au plus toutes les 60 s ; l'évènement « ia-pret » redemande un rendu à l'arrivée.
+const otherBars = new Map<string, { bars: Candle[]; at: number; busy: boolean }>()
+export function closedCandles(symbol: string, tf: number): Candle[] | null {
+  if (!symbol) return null
+  const key = `${symbol}|${tf}`
+  let e = otherBars.get(key)
+  if (!e) { e = { bars: [], at: 0, busy: false }; otherBars.set(key, e) }
+  if (!e.busy && Date.now() - e.at > 60000) {
+    const st = e
+    st.busy = true; st.at = Date.now()
+    api.candles(symbol, tf, undefined, 500).then((got) => { st.bars = got })
+      .catch((err) => console.warn('bougies de l\'UT supérieure indisponibles', err))
+      .finally(() => { st.busy = false; ready() })
+  }
+  const now = Date.now() / 1000
+  return e.at && e.bars.length ? e.bars.filter((x) => x.time + tf <= now) : null
+}
+
+// ---- probabilités IA d'une AUTRE unité de temps (ex. IA H4 utilisée comme filtre sur un graphique M5) -----------
+// Mêmes probabilités que l'indicateur IA calculé par le moteur sur cette UT ; rafraîchies au plus toutes les 60 s.
+interface Series { preds: Map<number, number>; times: number[]; status: string; error: string | null; at: number; busy: boolean; from: number; lastT: number }
+const series = new Map<string, Series>()
+export function aiServerSeries(symbol: string, tf: number, params: Partial<AiParams>, from: number):
+  { times: number[]; preds: Map<number, number>; status: string; error: string | null } | null {
+  if (!symbol) return null
+  const q: Record<string, number> = {}
+  for (const k of SERVER_KEYS) if (params[k] != null) q[k] = params[k] as number
+  const key = JSON.stringify([symbol, tf, q])
+  let e = series.get(key)
+  if (!e) { e = { preds: new Map(), times: [], status: 'pending', error: null, at: 0, busy: false, from: Infinity, lastT: 0 }; series.set(key, e) }
+  const wait = e.status === 'ready' && from >= e.from ? 60000 : 15000
+  if (!e.busy && (e.at === 0 || Date.now() - e.at > wait)) {
+    const st = e
+    st.busy = true; st.at = Date.now()
+    const start = from < st.from || st.status !== 'ready' ? from : st.lastT + 1
+    api.aiPredictions({ symbol, tf, ...q, start }).then((r) => {
+      for (const [t, p] of r.predictions) { st.preds.set(t, p); if (t > st.lastT) st.lastT = t }
+      st.times = [...st.preds.keys()].sort((a, b) => a - b)
+      if (start === from) st.from = Math.min(st.from, from)
+      st.status = r.status; st.error = r.error
+    }).catch((err) => { st.status = 'error'; st.error = String(err) })
+      .finally(() => { st.busy = false; ready() })
+  }
+  return { times: e.times, preds: e.preds, status: e.status, error: e.error }
+}
 
 // historique ancien par paire / UT : bougies triées, et « plus rien avant » quand la base est épuisée
 const older = new Map<string, { bars: Candle[]; exhausted: boolean; loading: boolean }>()
