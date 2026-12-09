@@ -25,11 +25,13 @@ from datetime import datetime, timezone
 import asyncpg
 import numpy as np
 
-from . import nets
+from . import nets, scan
 
 log = logging.getLogger("ai")
 
-MAX_ACTIVE = int(os.getenv("AI_MAX_MODELS", "20"))
+MAX_ACTIVE = int(os.getenv("AI_MAX_MODELS", "30"))   # même valeur que l'API
+SCAN_WORKERS = int(os.getenv("AI_SCAN_WORKERS", "3"))   # processus pour les explorations de réglages
+SCAN_EVAL = 5000                                        # bougies évaluées par une exploration
 BACKFILL = 2000          # bougies passées couvertes à la création d'une configuration
 IDLE_DAYS = 7
 CYCLE_S = 15
@@ -37,6 +39,12 @@ CYCLE_S = 15
 
 def _ts(epoch: int) -> datetime:
     return datetime.fromtimestamp(epoch, tz=timezone.utc)
+
+
+def _scan_job(arrays, q, ev, tf, higher):
+    """Une case de l'exploration (exécutée dans un processus de calcul)."""
+    t, o, h, l, c = arrays
+    return scan.evaluate(t, o, h, l, c, q, ev, tf=tf, higher=higher)
 
 
 def _job(arrays, q, start, state, tf=0, higher=None):
@@ -54,13 +62,96 @@ class AiService:
         self.states: dict[int, tuple[int, nets.State]] = {}     # id → (version, réseaux en mémoire)
         self.executor = ProcessPoolExecutor(2, mp_context=mp.get_context("spawn"))
         self.running: set[int] = set()                         # configurations en cours de calcul
+        self.scan_ex: ProcessPoolExecutor | None = None         # créé à la première exploration
+        self.scan_wake = asyncio.Event()
         self.saved: set[int] = set()                           # réseaux à jour en base
 
     def shutdown(self):
         self.executor.shutdown(wait=False, cancel_futures=True)
+        if self.scan_ex is not None:
+            self.scan_ex.shutdown(wait=False, cancel_futures=True)
 
     def notify(self, *_):
         self.wake.set()
+
+    def notify_scan(self, *_):
+        self.scan_wake.set()
+
+    # ---- exploration des réglages ----------------------------------------------------------------------
+    async def scan_loop(self):
+        """Traite les explorations demandées (une à la fois ; ses cases en parallèle dans SCAN_WORKERS processus)."""
+        async with self.pool.acquire() as con:            # explorations interrompues par un redémarrage : on reprend
+            await con.execute("UPDATE ai_scans SET status='pending', progress=0 WHERE status='running'")
+        while True:
+            try:
+                async with self.pool.acquire() as con:
+                    r = await con.fetchrow("SELECT * FROM ai_scans WHERE status='pending' ORDER BY id LIMIT 1")
+                if r is not None:
+                    await self.run_scan(r)
+                    continue
+            except Exception:  # noqa: BLE001
+                log.exception("Exploration IA")
+            try:
+                await asyncio.wait_for(self.scan_wake.wait(), 30)
+            except TimeoutError:
+                pass
+            self.scan_wake.clear()
+
+    async def run_scan(self, r):
+        sid, symbol, tf = r["id"], r["symbol"], r["tf"]
+        base = nets.normalize(json.loads(r["params"]) if isinstance(r["params"], str) else dict(r["params"]))
+        now = int(time.time())
+        need = base["mem"] + max(scan.GRID_H) + 150 + SCAN_EVAL
+        async with self.pool.acquire() as con:
+            await con.execute("UPDATE ai_scans SET status='running', progress=0, error=NULL WHERE id=$1", sid)
+            rows = await con.fetch("""
+                SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
+                WHERE symbol=$1 AND tf=$2 AND ts + make_interval(secs => $2) <= to_timestamp($3)
+                  AND (extract(epoch FROM ts)::bigint % tf) = 0
+                ORDER BY ts DESC LIMIT $4""", symbol, tf, now, need)
+        rows = list(reversed(rows))
+        if len(rows) < 2500:
+            async with self.pool.acquire() as con:
+                await con.execute("UPDATE ai_scans SET status='error', error=$2, finished_at=now() WHERE id=$1", sid,
+                                  f"pas assez de bougies ({len(rows)}, il en faut au moins 2 500)")
+            return
+        arr = [np.array([x[k] for x in rows], dtype=float) for k in ("t", "open", "high", "low", "close")]
+        ev = min(SCAN_EVAL, len(rows) - 1500)                  # le reste sert d'historique d'apprentissage
+        higher = None
+        if base.get("mtf"):
+            higher = []
+            async with self.pool.acquire() as con:
+                for TF in nets.higher_tfs(tf):
+                    hr = await con.fetch("""
+                        SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
+                        WHERE symbol=$1 AND tf=$2 AND ts >= to_timestamp($3) AND ts + make_interval(secs => $2) <= to_timestamp($4)
+                          AND (extract(epoch FROM ts)::bigint % tf) = 0 ORDER BY ts""",
+                                         symbol, TF, int(arr[0][0]) - 70 * TF, now)
+                    higher.append((TF, *[np.array([x[k] for x in hr], dtype=float)
+                                         for k in ("t", "open", "high", "low", "close")]))
+        if self.scan_ex is None:
+            self.scan_ex = ProcessPoolExecutor(SCAN_WORKERS, mp_context=mp.get_context("spawn"))
+        combos = [(hh, nn) for hh in scan.GRID_H for nn in scan.GRID_N]
+        cells: list[dict] = []
+        t0 = time.monotonic()
+        meta = {"grid_h": scan.GRID_H, "grid_n": scan.GRID_N, "eval": ev, "split": scan.SPLIT,
+                "from": int(arr[0][len(rows) - ev]), "to": int(arr[0][-1]), "cells": cells}
+        loop = asyncio.get_running_loop()
+        futs = [loop.run_in_executor(self.scan_ex, _scan_job, arr, nets.normalize({**base, "h": hh, "n": nn}), ev, tf, higher)
+                for hh, nn in combos]
+        for f in asyncio.as_completed(futs):
+            try:
+                cells.append(await f)
+            except Exception as e:  # noqa: BLE001
+                log.exception("Exploration IA %s : case en erreur", sid)
+                meta["error"] = str(e)[:300]
+            async with self.pool.acquire() as con:
+                await con.execute("UPDATE ai_scans SET progress=$2, result=$3 WHERE id=$1", sid,
+                                  len(cells) / len(combos), json.dumps(meta))
+        async with self.pool.acquire() as con:
+            await con.execute("UPDATE ai_scans SET status=$2, finished_at=now(), progress=1, result=$3 WHERE id=$1", sid,
+                              "done" if cells else "error", json.dumps(meta))
+        log.info("Exploration IA %s %s %ss : %d cases en %.0f s", sid, symbol, tf, len(cells), time.monotonic() - t0)
 
     async def loop(self):
         while True:
@@ -81,6 +172,9 @@ class AiService:
             for r in paused:
                 self.states.pop(r["id"], None)
                 log.info("IA : configuration %s mise en pause (non consultée depuis %d jours)", r["id"], IDLE_DAYS)
+            paused = await con.fetch("SELECT id FROM ai_models WHERE NOT enabled")
+            for r in paused:                                   # pause décidée par l'API : on libère la mémoire
+                self.states.pop(r["id"], None)
             rows = await con.fetch("""SELECT id, symbol, tf, params, version, status, last_trained FROM ai_models
                                      WHERE enabled ORDER BY last_requested DESC LIMIT $1""", MAX_ACTIVE)
         for r in rows:

@@ -517,10 +517,11 @@ async def main():
     await listener.add_listener("backtests", lambda _c, _p, _ch, payload: eng.backtest_queue.put_nowait(int(payload)))
     await listener.add_listener("trend_reports", lambda _c, _p, _ch, payload: analysis.reports.put_nowait(int(payload)))
     await listener.add_listener("ai_models", ai.notify)
+    await listener.add_listener("ai_scans", ai.notify_scan)
 
     tasks = [asyncio.create_task(t) for t in
              (eng.paper_resolver(), eng.backtest_worker(), eng.heartbeat(), eng.reloader(),
-              analysis.sync_loop(), analysis.report_worker(), portfolio.loop(), ai.loop())]
+              analysis.sync_loop(), analysis.report_worker(), portfolio.loop(), ai.loop(), ai.scan_loop())]
     await stop.wait()
     log.info("Arrêt demandé")
     for t in tasks:

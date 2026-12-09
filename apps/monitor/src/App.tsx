@@ -16,6 +16,7 @@ import { DrawBar, TopBar } from './Toolbar'
 import { currentView, listen, plain, post, viewUrl, type ChartCmd } from './sync'
 
 const PREFS = 'monitor.prefs'
+interface SymbolTools { indicators: IndicatorInstance[]; signalTools: SignalInstance[] }
 interface Prefs {
   symbol: string
   tf: number
@@ -23,6 +24,9 @@ interface Prefs {
   magnet: boolean
   showTrades: boolean
   trendBand: boolean
+  // indicateurs et outils de signaux PAR ACTIF (analyses différentes selon la paire) ; `indicators` / `signalTools`
+  // = ancienne liste commune, reprise comme point de départ pour un actif qui n'a pas encore la sienne
+  bySymbol: Record<string, SymbolTools>
   indicators: IndicatorInstance[]
   signalTools: SignalInstance[]   // outils de signaux (onglet Signaux de la boîte à outils)
   projections: ProjectionInstance[]   // autres actifs superposés (onglet Projection)
@@ -39,7 +43,7 @@ type Overlay = { label: string; symbol: string; tf: number; trades: BacktestTrad
 
 function loadPrefs(): Prefs {
   const def: Prefs = { symbol: 'R_100', tf: 60, hiddenSignals: [], magnet: true, showTrades: true, trendBand: true,
-    indicators: [], signalTools: [], projections: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
+    bySymbol: {}, indicators: [], signalTools: [], projections: [], toolbox: true, toolboxTab: 'indicators', simAccountId: null,
     measureLot: 0.1, measureLots: {}, zones: DEFAULT_ZONES, news: DEFAULT_NEWS }
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS) ?? '{}')
@@ -106,6 +110,11 @@ export default function App() {
   const fees = acctFees && acctFees.id === prefs.simAccountId ? acctFees.fees : null
 
   const update = (patch: Partial<Prefs>) => setPrefs((p) => ({ ...p, ...patch }))
+  // outils de l'actif affiché (sa propre liste, sinon l'ancienne liste commune)
+  const toolsOf = (p: Prefs): SymbolTools => p.bySymbol[p.symbol] ?? { indicators: p.indicators, signalTools: p.signalTools }
+  const mine = toolsOf(prefs)
+  const updateTools = (patch: Partial<SymbolTools>) =>
+    setPrefs((p) => ({ ...p, bySymbol: { ...p.bySymbol, [p.symbol]: { ...toolsOf(p), ...patch } } }))
   useEffect(() => localStorage.setItem(PREFS, JSON.stringify(prefs)), [prefs])
 
   // ---- synchronisation entre onglets ---------------------------------------------------------------
@@ -244,7 +253,7 @@ export default function App() {
     <Toolbox
       tab={prefs.toolboxTab} onTab={(toolboxTab) => update({ toolboxTab })}
       symbol={prefs.symbol} tf={prefs.tf} onTf={(tf) => update({ tf })} timeframes={timeframes} price={price}
-      indicators={prefs.indicators} onIndicators={(indicators) => update({ indicators })}
+      indicators={mine.indicators} onIndicators={(indicators) => updateTools({ indicators })}
       tool={tool} onTool={setTool} magnet={prefs.magnet} onMagnet={(magnet) => update({ magnet })}
       drawings={drawings} chart={hasChart ? chartHandle : remoteChart} onClearDrawings={barProps.onClearDrawings}
       accountId={prefs.simAccountId} onAccountId={(simAccountId) => update({ simAccountId })}
@@ -253,7 +262,7 @@ export default function App() {
       measureLot={prefs.measureLot} onMeasureLot={(measureLot) => update({ measureLot })}
       measureLots={prefs.measureLots} onMeasureLots={(measureLots) => update({ measureLots })}
       fees={fees}
-      signalTools={prefs.signalTools} onSignalTools={(signalTools) => update({ signalTools })} toolSignals={toolSignals}
+      signalTools={mine.signalTools} onSignalTools={(signalTools) => updateTools({ signalTools })} toolSignals={toolSignals}
       projections={prefs.projections} onProjections={(projections) => update({ projections })} projStats={projStats}
       zoneSettings={prefs.zones} onZoneSettings={(z) => update({ zones: z })} zones={zones}
       panels={panels}
@@ -313,7 +322,7 @@ export default function App() {
           tool={tool}
           magnet={prefs.magnet}
           hiddenSignals={prefs.hiddenSignals}
-          signalTools={prefs.signalTools}
+          signalTools={mine.signalTools}
           onToolSignals={setToolSignals}
           projections={prefs.projections}
           onProjectionStats={setProjStats}
@@ -322,7 +331,7 @@ export default function App() {
           showTrades={prefs.showTrades}
           trendBand={prefs.trendBand}
           trendTfs={trendTfs}
-          indicators={prefs.indicators}
+          indicators={mine.indicators}
           measureLot={prefs.measureLot}
           measureLots={prefs.measureLots}
           fees={fees}

@@ -410,3 +410,29 @@ CREATE TRIGGER ai_models_changed
 ALTER TABLE ai_models ADD COLUMN IF NOT EXISTS state bytea;
 -- IA « fourchette de prix » : prix des quantiles 10 / 25 / 50 / 75 / 90 % attendus dans h bougies
 ALTER TABLE ai_predictions ADD COLUMN IF NOT EXISTS q real[];
+
+-- Exploration des réglages IA (horizon × bougies en entrée) demandée depuis le Monitor, calculée par le moteur
+CREATE TABLE IF NOT EXISTS ai_scans (
+    id          serial PRIMARY KEY,
+    symbol      text    NOT NULL,
+    tf          integer NOT NULL,
+    params      jsonb   NOT NULL,            -- réglages de base (shared/ai_params.py), h et n variant
+    key         text    NOT NULL,
+    status      text    NOT NULL DEFAULT 'pending',   -- pending / running / done / error
+    progress    real    NOT NULL DEFAULT 0,
+    result      jsonb,                       -- {grid_h, grid_n, eval, cells: [...]}
+    error       text,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS ai_scans_key ON ai_scans (key, created_at DESC);
+
+CREATE OR REPLACE FUNCTION notify_ai_scans() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify('ai_scans', NEW.id::text);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS ai_scans_created ON ai_scans;
+CREATE TRIGGER ai_scans_created AFTER INSERT ON ai_scans FOR EACH ROW EXECUTE FUNCTION notify_ai_scans();

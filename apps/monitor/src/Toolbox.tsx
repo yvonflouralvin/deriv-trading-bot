@@ -9,7 +9,11 @@ import type { NewsPrefs } from './api'
 import NumberField from './NumberField'
 import type { ChartHandle } from './Chart'
 import { drawingTfs } from './drawingVis'
-import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
+import { INDICATORS, aiParamsOf, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
+import AiExplorer from './AiExplorer'
+
+// indicateurs IA : réglages fixes ajoutés au calcul serveur
+const AI_FIXED: Record<string, Record<string, number>> = { ia: {}, ia_mtf: { mtf: 1 }, ia_range: { task: 1 }, ia_range_mtf: { task: 1, mtf: 1 } }
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
 import type { Zone, ZoneSettings } from './zones'
 import { SIGNAL_TOOLS, newSignalTool, signalToolDef, signalToolLabel, type SignalInstance, type SignalResult } from './signals'
@@ -183,8 +187,9 @@ function IndicatorsTab(p: Props) {
       </div>
       <p className="muted small">{indicatorDef(pick)?.description}</p>
       <ZonesCard {...p} />
-      <div className="tb-title">Indicateurs ajoutés ({p.indicators.length})</div>
-      {p.indicators.length === 0 && <p className="muted">Aucun indicateur sur le graphique.</p>}
+      <div className="tb-title">Indicateurs de {p.symbol} ({p.indicators.length})</div>
+      <p className="muted small">Chaque actif garde ses propres indicateurs (et ses outils de signaux).</p>
+      {p.indicators.length === 0 && <p className="muted">Aucun indicateur sur ce graphique.</p>}
       {p.indicators.map((i) => {
         const d = indicatorDef(i.id)
         if (!d) return null
@@ -223,6 +228,11 @@ function IndicatorsTab(p: Props) {
               ))}
             </div>
             <TfPicker value={i.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(i.uid, { tfs: v ?? undefined })} />
+            {AI_FIXED[i.id] && (() => {
+              const q = { ...aiParamsOf(i.params), ...AI_FIXED[i.id] }
+              return <AiExplorer symbol={p.symbol} tf={p.tf} params={q} h={q.h} n={q.n}
+                                 onApply={(h, n) => upd(i.uid, { params: { ...i.params, h, n } })} />
+            })()}
             </div>
             )}
           </div>
@@ -250,7 +260,7 @@ function SignalsTab(p: Props) {
         <button className="primary" onClick={() => { const n = newSignalTool(pick); p.onSignalTools([...p.signalTools, n]); toggle(n.uid) }}>+ Ajouter</button>
       </div>
       <p className="muted small">{signalToolDef(pick)?.description}</p>
-      <div className="tb-title">Outils de signaux ({p.signalTools.length})</div>
+      <div className="tb-title">Outils de signaux de {p.symbol} ({p.signalTools.length})</div>
       {p.signalTools.length === 0 && <p className="muted">Aucun outil. Ajoutez-en un pour afficher ses signaux sur le graphique.</p>}
       {p.signalTools.map((s) => {
         const d = signalToolDef(s.id)
