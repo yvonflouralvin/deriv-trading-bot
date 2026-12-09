@@ -242,6 +242,8 @@ button:disabled { opacity: 0.45; cursor: default; }
 .tb-params label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
 .tb-params input, .tb-params select { width: 92px; padding: 4px 6px; }
 .tb-params label.color input { width: 44px; height: 26px; padding: 1px; }
+.tb-params label.wide { flex-basis: 100%; }
+.tb-params label.wide select { width: 100%; }
 .tb-tools { display: grid; grid-template-columns: repeat(2, 1fr); gap: 3px; }
 .tb-tools button { display: flex; align-items: center; gap: 6px; text-align: left; padding: 5px 6px; border-color: var(--border); }
 .tb-tools .ico { width: 18px; text-align: center; font-size: 15px; }

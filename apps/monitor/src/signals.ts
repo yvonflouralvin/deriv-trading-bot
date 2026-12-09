@@ -4,7 +4,7 @@
 // l'historique chargé. Ce bilan est indicatif : il ne remplace pas une évaluation sur un long historique.
 
 import type { Candle } from './api'
-import { aiParamDefs, aiParamsOf, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
+import { aiModelName, aiParamDefs, aiParamsOf, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
 import { aiResult } from './aiClient'
 import { detectFigures, figureParams } from './figures'
 
@@ -176,8 +176,8 @@ function aiSignals(b: Candle[], p: Record<string, number>): RawSignal[] {
     const v = r.prob[i]
     if (v == null) { prev = null; continue }
     // signal à l'ENTRÉE dans la zone confiante (pas à chaque bougie tant qu'elle y reste)
-    if (v >= hi && (prev == null || prev < hi)) out.push({ i, side: 'up', detail: `IA : ${fr(100 * v, 1)} % de chances de hausse dans ${q.h} bougies` })
-    else if (v <= lo && (prev == null || prev > lo)) out.push({ i, side: 'down', detail: `IA : ${fr(100 * (1 - v), 1)} % de chances de baisse dans ${q.h} bougies` })
+    if (v >= hi && (prev == null || prev < hi)) out.push({ i, side: 'up', detail: `IA ${aiModelName(q)} : ${fr(100 * v, 1)} % de chances de hausse dans ${q.h} bougies` })
+    else if (v <= lo && (prev == null || prev > lo)) out.push({ i, side: 'down', detail: `IA ${aiModelName(q)} : ${fr(100 * (1 - v), 1)} % de chances de baisse dans ${q.h} bougies` })
     prev = v
   }
   return out
@@ -211,7 +211,7 @@ export function signalToolLabel(s: SignalInstance): string {
     const on = [q.engulf && 'avalements', q.pin && 'marteaux', q.star && 'étoiles'].filter(Boolean)
     return `${d.short} (${on.length ? on.join(', ') : 'aucun motif'})`
   }
-  if (d.id === 'ia') return `${d.short} (↑ ${q.h} bougies · modèle ${q.model} · seuil ${q.seuil} %)`
+  if (d.id === 'ia') return `${d.short} (${aiModelName(q)} · ↑ ${q.h} bougies · seuil ${q.seuil} %)`
   if (d.id === 'figures') {
     const on = [q.double && 'doubles', q.triangle && 'triangles'].filter(Boolean)
     return `${d.short} (${on.length ? on.join(', ') : 'aucune'} · pivots ${q.pivot})`
