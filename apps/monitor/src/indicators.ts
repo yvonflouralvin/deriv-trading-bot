@@ -228,14 +228,16 @@ function line(name: string, color: string, bars: Candle[], vals: Num[]): Indicat
 export function aiParamDefs(): IndicatorParam[] {
   const d = AI_DEFAULTS
   return [
+    { key: 'source', label: 'Calcul', default: d.source, min: 0, max: 1, step: 1,
+      options: ['Serveur (moteur) : instantané, calculé en continu, partagé', 'Navigateur : calculé sur cet appareil à chaque ouverture'] },
     { key: 'h', label: 'Horizon : direction dans N bougies', default: d.h, min: 1, max: 100, step: 1 },
     { key: 'n', label: 'Bougies en entrée', default: d.n, min: 3, max: 30, step: 1 },
     { key: 'model', label: 'Type de réseau', default: d.model, min: 0, max: MODEL_NAMES.length - 1, step: 1,
       options: MODEL_NAMES.map((n, k) => `${n} — ${MODEL_HELP[k]}`) },
     { key: 'ens', label: 'Réseaux moyennés', default: d.ens, min: 1, max: 9, step: 1 },
-    { key: 'train', label: 'Exemples avant la 1re prédiction', default: d.train, min: 100, max: 5000, step: 50 },
+    { key: 'train', label: 'Exemples avant la 1re prédiction (navigateur)', default: d.train, min: 100, max: 5000, step: 50 },
     { key: 'retrain', label: 'Réapprendre toutes les N bougies', default: d.retrain, min: 5, max: 1000, step: 5 },
-    { key: 'hist', label: 'Historique d\'apprentissage en plus (bougies, 0 = affichées seulement)', default: d.hist, min: 0, max: 100000, step: 1000 },
+    { key: 'hist', label: 'Historique d\'apprentissage en plus (navigateur ; bougies, 0 = affichées seulement)', default: d.hist, min: 0, max: 100000, step: 1000 },
     { key: 'mem', label: 'Mémoire : exemples max (0 = tous)', default: d.mem, min: 0, max: 100000, step: 1000 },
     { key: 'epochs', label: 'Passes d\'apprentissage', default: d.epochs, min: 1, max: 200, step: 1 },
     { key: 'seuil', label: 'Seuil « confiant » (%)', default: d.seuil, min: 50, max: 95, step: 1 },
@@ -415,22 +417,26 @@ export const INDICATORS: IndicatorDef[] = [
       + 'Vert au-dessus du seuil, rouge en dessous de 100 − seuil. La « justesse » de la légende est mesurée sur des '
       + 'prédictions faites avant de connaître le résultat : 50 % = pas mieux qu’une pièce ; « hausses vues » / « baisses vues » : '
       + 'part des hausses (baisses) réelles que l’outil avait annoncées. Le réseau apprend aussi sur un long historique de la base '
-      + '(20 000 bougies par défaut, en plus de celles affichées). Par défaut, la tendance de fond est neutralisée : '
+      + '(20 000 bougies par défaut). Par défaut, le calcul est fait par le moteur sur le serveur (affichage instantané, '
+      + 'calcul en continu) ; il peut aussi être fait dans le navigateur. Par défaut, la tendance de fond est neutralisée : '
       + 'hausses et baisses pèsent autant à l’apprentissage, l’outil ne se contente pas de répéter la tendance. Aide à l’analyse, pas une certitude.',
     params: aiParamDefs(),
     colors: ['#b388ff'],
     compute: (b, p, c) => {
       const q = aiParamsOf(p), closed = b.slice(0, -1)
       const r = aiResult(closed, q)
-      const ln: IndicatorLine = { name: `IA ${aiModelName(q)} : apprentissage…`, color: c[0], kind: 'line', width: 2, hideLabel: false, data: [] }
+      const ln: IndicatorLine = { name: '', color: c[0], kind: 'line', width: 2, hideLabel: false, data: [] }
       const lines = [ln]
+      const where = q.source < 1 ? ' serveur' : ''
+      if (r?.status) ln.name = `IA ${aiModelName(q)}${where} : ${r.status}`
+      else if (!r) ln.name = `IA ${aiModelName(q)}${where} : apprentissage…`
       if (r) {
         const s = r.stats
         const n = (v: number) => v.toLocaleString('fr-FR')
         const nUp = Math.round(s.upRate * s.known), nDn = s.known - nUp
-        ln.name = s.known ? `IA ${aiModelName(q)} ↑${q.h} · justesse ${pct(s.hits / s.known)} (${n(s.known)})`
+        if (!r.status || s.known) ln.name = s.known ? `IA ${aiModelName(q)}${where} ↑${q.h} · justesse ${pct(s.hits / s.known)} (${n(s.known)})`
           + (nUp && nDn ? ` · hausses vues ${pct(s.upHits / nUp)} · baisses vues ${pct(s.dnHits / nDn)}` : '')
-          + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${n(s.confKnown)})` : ' · jamais confiant') : `IA ${aiModelName(q)} ↑${q.h}`
+          + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${n(s.confKnown)})` : ' · jamais confiant') : `IA ${aiModelName(q)}${where} ↑${q.h}`
         ln.data = r.prob.flatMap((v, i) => (v == null || i >= closed.length ? [] : [{
           time: closed[i].time, value: 100 * v,
           color: 100 * v >= q.seuil ? '#26a69a' : 100 * v <= 100 - q.seuil ? '#ef5350' : c[0],
@@ -505,6 +511,6 @@ export function newIndicator(id: string): IndicatorInstance {
 
 export function indicatorLabel(i: IndicatorInstance): string {
   const d = indicatorDef(i.id)
-  if (d?.id === 'ia') { const q = aiParamsOf(i.params); return `IA (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée)` }
+  if (d?.id === 'ia') { const q = aiParamsOf(i.params); return `IA (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée · ${q.source < 1 ? 'serveur' : 'navigateur'})` }
   return d ? `${d.short} (${d.params.map((p) => i.params[p.key]).join(', ')})` : i.id
 }

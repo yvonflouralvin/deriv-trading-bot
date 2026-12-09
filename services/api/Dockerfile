@@ -5,6 +5,7 @@ WORKDIR /app
 COPY services/api/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY services/api/*.py ./
+COPY shared/ai_params.py ./
 COPY db/schema.sql ./schema.sql
 RUN useradd --create-home app
 USER app

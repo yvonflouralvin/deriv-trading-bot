@@ -13,6 +13,8 @@ REST (préfixe /api) :
   GET    /candles?symbol&tf&limit&before
   GET    /drawings/{symbol}           dessins du Monitor
   PUT    /drawings/{symbol}
+  GET    /ai/predictions?symbol&tf&<réglages>&start&end   IA calculée par le moteur (crée la configuration)
+  GET    /ai/models                   configurations IA du moteur
 
 WebSocket /api/ws : le client envoie {"action":"subscribe","symbol":"R_100","tf":60}
 et reçoit {"type":"candle",...} et {"type":"tick",...} en direct.
@@ -38,6 +40,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from sim import SimBook
+import ai_params
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
@@ -278,6 +281,65 @@ def symbol_currencies(symbol: str) -> list[str]:
     if symbol.startswith("cry") and symbol.endswith("USD"):
         return ["USD"]
     return INDEX_CCY.get(symbol, [])
+
+
+# --------------------------------------------------------------------------- #
+# IA « direction du marché » calculée par le moteur (services/engine/ai)
+# --------------------------------------------------------------------------- #
+AI_MAX_MODELS = int(os.getenv("AI_MAX_MODELS", "20"))
+
+
+def _ai_model(r) -> dict:
+    params = r["params"] if isinstance(r["params"], dict) else json.loads(r["params"])
+    return {"id": r["id"], "symbol": r["symbol"], "tf": r["tf"], "params": params,
+            "model": ai_params.MODEL_NAMES[params.get("model", 1)], "enabled": r["enabled"], "status": r["status"],
+            "error": r["error"], "last_requested": r["last_requested"].timestamp(),
+            "last_trained": r["last_trained"].timestamp() if r["last_trained"] else None}
+
+
+@app.get("/api/ai/predictions", dependencies=[Depends(auth)])
+async def ai_predictions(request: Request, symbol: str, tf: int, start: int | None = None, end: int | None = None):
+    """Probabilités de hausse calculées par le moteur pour ces réglages. Si la configuration n'existe pas encore,
+    elle est créée (le moteur la calcule dans la foulée : statut « pending » puis « training » puis « ready »)."""
+    q = ai_params.normalize(dict(request.query_params))
+    key = f"{symbol}|{tf}|{json.dumps(q, sort_keys=True)}"
+    async with pool.acquire() as con:
+        row = await con.fetchrow("SELECT id, symbol, tf, params, enabled, status, error, last_requested, last_trained FROM ai_models WHERE key=$1", key)
+        if row is None or not row["enabled"]:
+            active = await con.fetchval("SELECT count(*) FROM ai_models WHERE enabled")
+            if active >= AI_MAX_MODELS:
+                return {"id": None, "status": "refused", "predictions": [], "params": q,
+                        "error": f"trop de configurations IA actives sur le serveur ({AI_MAX_MODELS}) : "
+                                 "réutilisez des réglages existants ou attendez qu'une configuration se mette en pause"}
+            if row is None:
+                if not await con.fetchval("SELECT EXISTS (SELECT 1 FROM candles WHERE symbol=$1 AND tf=$2)", symbol, tf):
+                    raise HTTPException(404, f"aucune bougie pour {symbol} en {tf} s")
+                row = await con.fetchrow("""INSERT INTO ai_models(symbol, tf, params, key) VALUES($1, $2, $3, $4)
+                    ON CONFLICT (key) DO UPDATE SET last_requested = now(), enabled = true
+                    RETURNING id, symbol, tf, params, enabled, status, error, last_requested, last_trained""",
+                                         symbol, tf, json.dumps(q), key)
+            else:
+                row = await con.fetchrow("""UPDATE ai_models SET enabled = true, last_requested = now() WHERE id=$1
+                    RETURNING id, symbol, tf, params, enabled, status, error, last_requested, last_trained""",
+                                         row["id"])
+        elif time.time() - row["last_requested"].timestamp() > 600:
+            await con.execute("UPDATE ai_models SET last_requested = now() WHERE id=$1", row["id"])
+        preds = await con.fetch("""
+            SELECT extract(epoch FROM ts)::bigint AS t, prob FROM ai_predictions
+            WHERE model_id=$1 AND ($2::bigint IS NULL OR ts >= to_timestamp($2)) AND ($3::bigint IS NULL OR ts <= to_timestamp($3))
+            ORDER BY ts DESC LIMIT 50000""", row["id"], start, end)
+    out = _ai_model(row)
+    out["predictions"] = [[p["t"], round(p["prob"], 5)] for p in reversed(preds)]
+    return out
+
+
+@app.get("/api/ai/models", dependencies=[Depends(auth)])
+async def ai_models():
+    async with pool.acquire() as con:
+        rows = await con.fetch("""SELECT m.id, m.symbol, m.tf, m.params, m.enabled, m.status, m.error, m.last_requested,
+                                         m.last_trained, (SELECT count(*) FROM ai_predictions p WHERE p.model_id = m.id) AS n
+                                  FROM ai_models m ORDER BY m.enabled DESC, m.last_requested DESC LIMIT 200""")
+    return [{**_ai_model(r), "predictions": r["n"]} for r in rows]
 
 
 @app.get("/api/news", dependencies=[Depends(auth)])

@@ -368,3 +368,43 @@ CREATE TABLE IF NOT EXISTS economic_events (
     UNIQUE (source, ts, currency, title)
 );
 CREATE INDEX IF NOT EXISTS economic_events_ts ON economic_events (ts);
+
+-- --------------------------------------------------------------------------------------------------
+-- IA « direction du marché » calculée par le moteur (services/engine/ai) : une configuration par
+-- paire + UT + réglages (créée à la demande par le Monitor via l'API), et ses probabilités par bougie.
+-- --------------------------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ai_models (
+    id             serial PRIMARY KEY,
+    symbol         text    NOT NULL,
+    tf             integer NOT NULL,
+    params         jsonb   NOT NULL,            -- réglages normalisés (shared/ai_params.py)
+    key            text    NOT NULL UNIQUE,     -- symbole|tf|réglages
+    enabled        boolean NOT NULL DEFAULT true,
+    status         text    NOT NULL DEFAULT 'pending',   -- pending / training / ready / waiting / error
+    error          text,
+    version        smallint NOT NULL DEFAULT 0,          -- version du calcul (ai/nets.py VERSION)
+    last_requested timestamptz NOT NULL DEFAULT now(),   -- mis en pause après 7 jours sans consultation
+    last_trained   timestamptz,
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS ai_predictions (
+    model_id  integer NOT NULL REFERENCES ai_models(id),
+    ts        timestamptz NOT NULL,          -- début de la bougie clôturée
+    prob      real NOT NULL,                 -- probabilité de hausse dans h bougies (0..1)
+    PRIMARY KEY (model_id, ts)
+);
+
+CREATE OR REPLACE FUNCTION notify_ai_models() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify('ai_models', NEW.id::text);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS ai_models_changed ON ai_models;
+CREATE TRIGGER ai_models_changed
+    AFTER INSERT OR UPDATE OF enabled ON ai_models
+    FOR EACH ROW EXECUTE FUNCTION notify_ai_models();
+-- réseaux appris (sérialisés) : un redémarrage du moteur reprend sans réapprendre
+ALTER TABLE ai_models ADD COLUMN IF NOT EXISTS state bytea;

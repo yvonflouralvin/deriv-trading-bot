@@ -12,6 +12,7 @@ Service 3 — Moteur de stratégie.
     * demo  : vrai contrat Rise/Fall sur le compte DÉMO Deriv (un compte réel
               est toujours refusé) ;
 - exécute les backtests demandés depuis le Monitor (LISTEN "backtests") ;
+- calcule l'IA « direction du marché » demandée par le Monitor (LISTEN "ai_models", voir ai/service.py) ;
 - publie chaque signal / trade sur le canal "engine" (relayé au Monitor).
 """
 
@@ -28,6 +29,7 @@ import asyncpg
 
 import backtest
 from analysis.service import TREND_TFS, AnalysisService
+from ai.service import AiService
 from portfolio.service import PortfolioService
 from deriv import TOKEN, USE_NEW_API, DerivClient, DerivError
 from strategies import REGISTRY, Bar
@@ -507,21 +509,24 @@ async def main():
     log.info("Analyse de tendance sur %s", ", ".join(f"{tf // 60} min" for tf in TREND_TFS))
     portfolio = PortfolioService(pool)
     eng.portfolio = portfolio
+    ai = AiService(pool)
 
     listener = await asyncpg.connect(DATABASE_URL)
     await listener.add_listener("market", eng.on_market)
     await listener.add_listener("strategies", lambda *_: eng.reload_needed.set())
     await listener.add_listener("backtests", lambda _c, _p, _ch, payload: eng.backtest_queue.put_nowait(int(payload)))
     await listener.add_listener("trend_reports", lambda _c, _p, _ch, payload: analysis.reports.put_nowait(int(payload)))
+    await listener.add_listener("ai_models", ai.notify)
 
     tasks = [asyncio.create_task(t) for t in
              (eng.paper_resolver(), eng.backtest_worker(), eng.heartbeat(), eng.reloader(),
-              analysis.sync_loop(), analysis.report_worker(), portfolio.loop())]
+              analysis.sync_loop(), analysis.report_worker(), portfolio.loop(), ai.loop())]
     await stop.wait()
     log.info("Arrêt demandé")
     for t in tasks:
         t.cancel()
     await listener.close()
+    ai.shutdown()
     if eng.demo.client:
         await eng.demo.client.close()
     await pool.close()
