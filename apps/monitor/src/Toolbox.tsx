@@ -205,10 +205,14 @@ function IndicatorsTab(p: Props) {
             <p className="muted small">{d.name} · {d.placement === 'overlay' ? 'sur le graphique' : 'panneau séparé'}</p>
             <div className="tb-params">
               {d.params.map((pr) => (
-                <label key={pr.key}>
+                <label key={pr.key} className={pr.options ? 'wide' : undefined}>
                   <span>{pr.label}</span>
-                  <NumberField min={pr.min} max={pr.max} step={pr.step ?? 1} value={i.params[pr.key]}
-                               onChange={(v) => { if (v != null) upd(i.uid, { params: { ...i.params, [pr.key]: v } }) }} />
+                  {pr.options
+                    ? <select value={i.params[pr.key] ?? pr.default} onChange={(e) => upd(i.uid, { params: { ...i.params, [pr.key]: Number(e.target.value) } })}>
+                        {pr.options.map((o, k) => <option key={k} value={k}>{o}</option>)}
+                      </select>
+                    : <NumberField min={pr.min} max={pr.max} step={pr.step ?? 1} value={i.params[pr.key] ?? pr.default}
+                                   onChange={(v) => { if (v != null) upd(i.uid, { params: { ...i.params, [pr.key]: v } }) }} />}
                 </label>
               ))}
               {i.colors.map((c, k) => (
@@ -271,10 +275,14 @@ function SignalsTab(p: Props) {
                 <p className="muted small">{d.description}</p>
                 <div className="tb-params">
                   {d.params.map((pr) => (
-                    <label key={pr.key}>
+                    <label key={pr.key} className={pr.options ? 'wide' : undefined}>
                       <span>{pr.label}</span>
-                      <NumberField min={pr.min} max={pr.max} step={pr.step ?? 1} value={q[pr.key]}
-                                   onChange={(v) => { if (v != null) upd(s.uid, { params: { ...s.params, [pr.key]: v } }) }} />
+                      {pr.options
+                        ? <select value={q[pr.key]} onChange={(e) => upd(s.uid, { params: { ...s.params, [pr.key]: Number(e.target.value) } })}>
+                            {pr.options.map((o, k) => <option key={k} value={k}>{o}</option>)}
+                          </select>
+                        : <NumberField min={pr.min} max={pr.max} step={pr.step ?? 1} value={q[pr.key]}
+                                       onChange={(v) => { if (v != null) upd(s.uid, { params: { ...s.params, [pr.key]: v } }) }} />}
                     </label>
                   ))}
                 </div>

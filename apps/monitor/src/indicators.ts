@@ -5,7 +5,7 @@
 import type { Candle } from './api'
 import { detectFigures, figureParams } from './figures'
 import { aiResult } from './aiClient'
-import { AI_DEFAULTS } from './ai'
+import { AI_DEFAULTS, MODEL_HELP, MODEL_NAMES } from './ai'
 
 export interface IndicatorParam {
   key: string
@@ -14,6 +14,7 @@ export interface IndicatorParam {
   min: number
   max: number
   step?: number
+  options?: string[]          // liste de choix (la valeur est l'indice) : affichée en menu déroulant
 }
 
 export interface IndicatorLine {
@@ -229,17 +230,22 @@ export function aiParamDefs(): IndicatorParam[] {
   return [
     { key: 'h', label: 'Horizon : direction dans N bougies', default: d.h, min: 1, max: 100, step: 1 },
     { key: 'n', label: 'Bougies en entrée', default: d.n, min: 3, max: 30, step: 1 },
-    { key: 'model', label: 'Modèle (0 = logistique, 1 / 2 / 3 = réseau à 1 / 2 / 3 couches)', default: d.model, min: 0, max: 3, step: 1 },
+    { key: 'model', label: 'Type de réseau', default: d.model, min: 0, max: MODEL_NAMES.length - 1, step: 1,
+      options: MODEL_NAMES.map((n, k) => `${n} — ${MODEL_HELP[k]}`) },
     { key: 'ens', label: 'Réseaux moyennés', default: d.ens, min: 1, max: 9, step: 1 },
     { key: 'train', label: 'Exemples avant la 1re prédiction', default: d.train, min: 100, max: 5000, step: 50 },
     { key: 'retrain', label: 'Réapprendre toutes les N bougies', default: d.retrain, min: 5, max: 1000, step: 5 },
-    { key: 'mem', label: 'Mémoire : exemples max (0 = tous)', default: d.mem, min: 0, max: 20000, step: 100 },
+    { key: 'hist', label: 'Historique d\'apprentissage en plus (bougies, 0 = affichées seulement)', default: d.hist, min: 0, max: 100000, step: 1000 },
+    { key: 'mem', label: 'Mémoire : exemples max (0 = tous)', default: d.mem, min: 0, max: 100000, step: 1000 },
     { key: 'epochs', label: 'Passes d\'apprentissage', default: d.epochs, min: 1, max: 200, step: 1 },
     { key: 'seuil', label: 'Seuil « confiant » (%)', default: d.seuil, min: 50, max: 95, step: 1 },
     { key: 'balance', label: 'Neutraliser la tendance de fond (1 = oui)', default: d.balance, min: 0, max: 1, step: 1 },
+    { key: 'extra', label: 'Entrées en plus : MACD, Bollinger, jour (1 = oui ; sans gain mesuré)', default: d.extra, min: 0, max: 1, step: 1 },
   ]
 }
 export const aiParamsOf = (p: Record<string, number>) => Object.fromEntries(aiParamDefs().map((x) => [x.key, p[x.key] ?? x.default]))
+/** Nom court du réseau choisi (ex. « LSTM ») */
+export const aiModelName = (p: Record<string, number>) => MODEL_NAMES[Math.max(0, Math.min(MODEL_NAMES.length - 1, Math.round(p.model ?? AI_DEFAULTS.model)))]
 
 const pct = (v: number) => `${(100 * v).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} %`
 
@@ -403,27 +409,28 @@ export const INDICATORS: IndicatorDef[] = [
   },
   {
     id: 'ia', name: 'IA : direction du marché (réseau de neurones)', short: 'IA', placement: 'pane',
-    description: 'Probabilité (0–100 %) que le prix soit plus haut dans N bougies, donnée par un réseau de neurones appris '
+    description: 'Probabilité (0–100 %) que le prix soit plus haut dans N bougies, donnée par un réseau de neurones (au choix : '
+      + 'logistique, dense à 1 / 2 / 3 couches, convolutif CNN 1D ou récurrent LSTM) appris '
       + 'sur l’historique chargé de cette paire et de cette unité de temps, sans jamais voir le futur (réappris régulièrement). '
       + 'Vert au-dessus du seuil, rouge en dessous de 100 − seuil. La « justesse » de la légende est mesurée sur des '
       + 'prédictions faites avant de connaître le résultat : 50 % = pas mieux qu’une pièce ; « hausses vues » / « baisses vues » : '
-      + 'part des hausses (baisses) réelles que l’outil avait annoncées. Par défaut, la tendance de fond est neutralisée : '
-      + 'hausses et baisses pèsent autant à l’apprentissage, l’outil ne se contente pas de répéter la tendance. Plus d’historique chargé = '
-      + 'plus d’exemples pour apprendre. Aide à l’analyse, pas une certitude.',
+      + 'part des hausses (baisses) réelles que l’outil avait annoncées. Le réseau apprend aussi sur un long historique de la base '
+      + '(20 000 bougies par défaut, en plus de celles affichées). Par défaut, la tendance de fond est neutralisée : '
+      + 'hausses et baisses pèsent autant à l’apprentissage, l’outil ne se contente pas de répéter la tendance. Aide à l’analyse, pas une certitude.',
     params: aiParamDefs(),
     colors: ['#b388ff'],
     compute: (b, p, c) => {
       const q = aiParamsOf(p), closed = b.slice(0, -1)
       const r = aiResult(closed, q)
-      const ln: IndicatorLine = { name: 'IA : apprentissage…', color: c[0], kind: 'line', width: 2, hideLabel: false, data: [] }
+      const ln: IndicatorLine = { name: `IA ${aiModelName(q)} : apprentissage…`, color: c[0], kind: 'line', width: 2, hideLabel: false, data: [] }
       const lines = [ln]
       if (r) {
         const s = r.stats
         const n = (v: number) => v.toLocaleString('fr-FR')
         const nUp = Math.round(s.upRate * s.known), nDn = s.known - nUp
-        ln.name = s.known ? `IA ↑${q.h} · justesse ${pct(s.hits / s.known)} (${n(s.known)})`
+        ln.name = s.known ? `IA ${aiModelName(q)} ↑${q.h} · justesse ${pct(s.hits / s.known)} (${n(s.known)})`
           + (nUp && nDn ? ` · hausses vues ${pct(s.upHits / nUp)} · baisses vues ${pct(s.dnHits / nDn)}` : '')
-          + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${n(s.confKnown)})` : ' · jamais confiant') : `IA ↑${q.h}`
+          + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${n(s.confKnown)})` : ' · jamais confiant') : `IA ${aiModelName(q)} ↑${q.h}`
         ln.data = r.prob.flatMap((v, i) => (v == null || i >= closed.length ? [] : [{
           time: closed[i].time, value: 100 * v,
           color: 100 * v >= q.seuil ? '#26a69a' : 100 * v <= 100 - q.seuil ? '#ef5350' : c[0],
@@ -498,5 +505,6 @@ export function newIndicator(id: string): IndicatorInstance {
 
 export function indicatorLabel(i: IndicatorInstance): string {
   const d = indicatorDef(i.id)
+  if (d?.id === 'ia') { const q = aiParamsOf(i.params); return `IA (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée)` }
   return d ? `${d.short} (${d.params.map((p) => i.params[p.key]).join(', ')})` : i.id
 }
