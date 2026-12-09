@@ -101,6 +101,11 @@ class AiService:
         sid, symbol, tf = r["id"], r["symbol"], r["tf"]
         base = nets.normalize(json.loads(r["params"]) if isinstance(r["params"], str) else dict(r["params"]))
         now = int(time.time())
+        if base.get("task") == 2:
+            async with self.pool.acquire() as con:
+                await con.execute("UPDATE ai_scans SET status='error', error=$2, finished_at=now() WHERE id=$1", sid,
+                                  "exploration non disponible pour le signal « IA : retournement »")
+            return
         need = base["mem"] + max(scan.GRID_H) + 150 + SCAN_EVAL
         async with self.pool.acquire() as con:
             await con.execute("UPDATE ai_scans SET status='running', progress=0, error=NULL WHERE id=$1", sid)
@@ -195,6 +200,8 @@ class AiService:
     async def update(self, r):
         mid, symbol, tf = r["id"], r["symbol"], r["tf"]
         q = nets.normalize(json.loads(r["params"]) if isinstance(r["params"], str) else dict(r["params"]))
+        if q.get("task") == 2:
+            q["barrier"] = q["pips"] * nets.pip_size(symbol)      # objectif / stop en prix
         full = r["version"] != nets.VERSION
         now = int(time.time())
         async with self.pool.acquire() as con:
@@ -278,6 +285,7 @@ class AiService:
         if saved is not None:
             self.saved.add(mid)
         if full:
-            kind = ("fourchette" if q.get("task") else "direction") + (" multi-UT" if q.get("mtf") else "")
+            kind = {1: "fourchette", 2: f"objectif {q.get('pips')} pips avant stop"}.get(q.get("task"), "direction") \
+                + (" multi-UT" if q.get("mtf") else "")
             log.info("IA %s %s %ss (%s %s, h=%d) : %d prédictions calculées en %.0f s", mid, symbol, tf, kind,
                      nets.MODEL_NAMES[q["model"]], q["h"], len(recs), secs)

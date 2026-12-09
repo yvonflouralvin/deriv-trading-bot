@@ -30,6 +30,7 @@ export interface AiParams {
   source: number     // 0 = calcul par le moteur (serveur), 1 = dans le navigateur
   task?: number      // 1 = fourchette de prix (serveur seulement)
   mtf?: number       // 1 = entrées multi-UT (serveur seulement)
+  pips?: number      // task = 2 : objectif en pips
   l2?: number        // régularisation (interne)
 }
 

@@ -39,7 +39,7 @@ def evaluate(t, o, h, l, c, q: dict, ev: int, tf: int = 0, higher=None) -> dict:
     H = q["h"]
     E = n - start
     cut = start + int(E * SPLIT)
-    if q.get("task"):
+    if q.get("task") == 1:
         return {**_eval_range(pr, o, h, l, c, H, start, cut), "n": q["n"]}
     sel, val, rs, rv = [], [], [], []
     for i in range(start, n - H, H):
