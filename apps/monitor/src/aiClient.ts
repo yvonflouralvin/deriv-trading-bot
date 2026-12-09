@@ -21,6 +21,25 @@ let ctx = { symbol: '', tf: 0 }
 export function setAiContext(symbol: string, tf: number) { ctx = { symbol, tf } }
 export const aiContext = () => ctx
 
+// ---- bougies d'une AUTRE unité de temps (ex. H4 lue depuis un graphique M5), CLÔTURÉES seulement ----------------
+// Les 500 dernières, rechargées au plus toutes les 60 s ; l'évènement « ia-pret » redemande un rendu à l'arrivée.
+const otherBars = new Map<string, { bars: Candle[]; at: number; busy: boolean }>()
+export function closedCandles(symbol: string, tf: number): Candle[] | null {
+  if (!symbol) return null
+  const key = `${symbol}|${tf}`
+  let e = otherBars.get(key)
+  if (!e) { e = { bars: [], at: 0, busy: false }; otherBars.set(key, e) }
+  if (!e.busy && Date.now() - e.at > 60000) {
+    const st = e
+    st.busy = true; st.at = Date.now()
+    api.candles(symbol, tf, undefined, 500).then((got) => { st.bars = got })
+      .catch((err) => console.warn('bougies de l\'UT supérieure indisponibles', err))
+      .finally(() => { st.busy = false; ready() })
+  }
+  const now = Date.now() / 1000
+  return e.at && e.bars.length ? e.bars.filter((x) => x.time + tf <= now) : null
+}
+
 // ---- probabilités IA d'une AUTRE unité de temps (ex. IA H4 utilisée comme filtre sur un graphique M5) -----------
 // Mêmes probabilités que l'indicateur IA calculé par le moteur sur cette UT ; rafraîchies au plus toutes les 60 s.
 interface Series { preds: Map<number, number>; times: number[]; status: string; error: string | null; at: number; busy: boolean; from: number; lastT: number }

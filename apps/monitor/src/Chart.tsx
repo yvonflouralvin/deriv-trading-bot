@@ -729,6 +729,10 @@ export default function Chart(p: Props) {
       results.push(r)
       for (const x of r.list) {
         const up = x.side === 'up'
+        if (x.mark) {                                 // repère (signal recherché de l'UT supérieure)
+          m.push({ time: t(x.time), position: up ? 'belowBar' : 'aboveBar', shape: 'square', color: up ? d.color.up : d.color.down, text: x.label ?? '' })
+          continue
+        }
         m.push({ time: t(x.time), position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown',
                  color: up ? d.color.up : d.color.down, text: x.label ?? d.short })
         if (x.exit) {

@@ -333,9 +333,9 @@ function SignalsTab(p: Props) {
                         <thead><tr><th>Bougie</th><th>Sens</th><th>Entrée</th><th>Sortie</th></tr></thead>
                         <tbody>
                           {r.list.slice(-12).reverse().map((x) => (
-                            <tr key={x.time} title={x.detail}>
+                            <tr key={`${x.time}-${x.mark ? 'r' : 's'}-${x.side}`} title={x.detail}>
                               <td>{fmtDate(x.time)}</td>
-                              <td className={x.side === 'up' ? 'up' : 'down'}>{x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted small"> · {x.label}</span> : null}</td>
+                              <td className={x.side === 'up' ? 'up' : 'down'}>{x.mark ? (x.side === 'up' ? '🎯 sens recherché ▲' : '🎯 sens recherché ▼') : x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted small"> · {x.label}</span> : null}</td>
                               <td>{fmtPx(x.price)}</td>
                               <td className={x.exit ? (x.exit.pips > 0 ? 'up' : 'down') : 'muted'}>
                                 {x.exit ? `${x.exit.kind === 'tp' ? 'objectif' : 'stop'} ${sgn(x.exit.pips, 0)} pips` : x.open ? 'en cours' : '—'}</td>
