@@ -283,7 +283,7 @@ export interface AiServer {
   error: string | null
   model?: string
   last_trained?: number | null
-  predictions: [number, number][]
+  predictions: ([number, number] | [number, number, number[]])[]   // [t, proba] ; fourchette : + prix des quantiles
 }
 
 export const api = {

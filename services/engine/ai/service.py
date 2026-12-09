@@ -39,11 +39,11 @@ def _ts(epoch: int) -> datetime:
     return datetime.fromtimestamp(epoch, tz=timezone.utc)
 
 
-def _job(arrays, q, start, state):
+def _job(arrays, q, start, state, tf=0, higher=None):
     """Exécuté dans le processus de calcul."""
     t, o, h, l, c = arrays
     t0 = time.monotonic()
-    prob, st = nets.run(t, o, h, l, c, q, start, state)
+    prob, st = nets.run(t, o, h, l, c, q, start, state, tf=tf, higher=higher)
     return prob[start:], st, time.monotonic() - t0
 
 
@@ -150,19 +150,33 @@ class AiService:
                     log.warning("IA %s : réseaux sauvegardés illisibles, réapprentissage", mid)
         if start >= len(rows):
             return
+        higher = None
+        if q.get("mtf"):
+            # bougies CLÔTURÉES des UT supérieures couvrant la période (+ 70 bougies de démarrage des calculs)
+            higher = []
+            async with self.pool.acquire() as con:
+                for TF in nets.higher_tfs(tf):
+                    hr = await con.fetch("""
+                        SELECT extract(epoch FROM ts)::bigint AS t, open, high, low, close FROM candles
+                        WHERE symbol=$1 AND tf=$2 AND ts >= to_timestamp($3) AND ts + make_interval(secs => $2) <= to_timestamp($4)
+                          AND (extract(epoch FROM ts)::bigint % tf) = 0 ORDER BY ts""",
+                                         symbol, TF, int(t[0]) - 70 * TF, now)
+                    higher.append((TF, *[np.array([x[k] for x in hr], dtype=float)
+                                         for k in ("t", "open", "high", "low", "close")]))
         loop = asyncio.get_running_loop()
-        prob, st, secs = await loop.run_in_executor(self.executor, _job, arr, q, start, state)
+        prob, st, secs = await loop.run_in_executor(self.executor, _job, arr, q, start, state, tf, higher)
         saved = None
         if st is not None:
             self.states[mid] = (nets.VERSION, st)
             if st is not state or mid not in self.saved:          # réappris (ou jamais sauvegardé) : on sauvegarde
                 saved = pickle.dumps(nets.State([nets.clone(n) for n in st.nets], st.kt))
-        recs = [(mid, _ts(int(t[start + k])), float(p)) for k, p in enumerate(prob) if p is not None]
+        recs = [(mid, _ts(int(t[start + k])), float(p[0]), p[1]) if isinstance(p, tuple)
+                else (mid, _ts(int(t[start + k])), float(p), None) for k, p in enumerate(prob) if p is not None]
         async with self.pool.acquire() as con:
             async with con.transaction():
                 if recs:
-                    await con.executemany("""INSERT INTO ai_predictions(model_id, ts, prob) VALUES($1, $2, $3)
-                        ON CONFLICT (model_id, ts) DO UPDATE SET prob = EXCLUDED.prob""", recs)
+                    await con.executemany("""INSERT INTO ai_predictions(model_id, ts, prob, q) VALUES($1, $2, $3, $4)
+                        ON CONFLICT (model_id, ts) DO UPDATE SET prob = EXCLUDED.prob, q = EXCLUDED.q""", recs)
                 await con.execute("""UPDATE ai_models SET status=$2, error=$3, version=$4, last_trained=now(),
                                      state = coalesce($5, state) WHERE id=$1""", mid, "ready" if recs or not full else "waiting",
                                   None if recs or not full else "aucune prédiction possible (historique trop court ?)",
@@ -170,5 +184,6 @@ class AiService:
         if saved is not None:
             self.saved.add(mid)
         if full:
-            log.info("IA %s %s %ss (%s, h=%d) : %d probabilités calculées en %.0f s", mid, symbol, tf,
+            kind = ("fourchette" if q.get("task") else "direction") + (" multi-UT" if q.get("mtf") else "")
+            log.info("IA %s %s %ss (%s %s, h=%d) : %d prédictions calculées en %.0f s", mid, symbol, tf, kind,
                      nets.MODEL_NAMES[q["model"]], q["h"], len(recs), secs)

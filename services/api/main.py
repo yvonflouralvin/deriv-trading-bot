@@ -299,7 +299,8 @@ def _ai_model(r) -> dict:
 
 @app.get("/api/ai/predictions", dependencies=[Depends(auth)])
 async def ai_predictions(request: Request, symbol: str, tf: int, start: int | None = None, end: int | None = None):
-    """Probabilités de hausse calculées par le moteur pour ces réglages. Si la configuration n'existe pas encore,
+    """Probabilités de hausse calculées par le moteur pour ces réglages (options : mtf=1 multi-UT, task=1 fourchette
+    de prix, qui ajoute les prix des quantiles 10 / 25 / 50 / 75 / 90 %). Si la configuration n'existe pas encore,
     elle est créée (le moteur la calcule dans la foulée : statut « pending » puis « training » puis « ready »)."""
     q = ai_params.normalize(dict(request.query_params))
     key = f"{symbol}|{tf}|{json.dumps(q, sort_keys=True)}"
@@ -325,11 +326,13 @@ async def ai_predictions(request: Request, symbol: str, tf: int, start: int | No
         elif time.time() - row["last_requested"].timestamp() > 600:
             await con.execute("UPDATE ai_models SET last_requested = now() WHERE id=$1", row["id"])
         preds = await con.fetch("""
-            SELECT extract(epoch FROM ts)::bigint AS t, prob FROM ai_predictions
+            SELECT extract(epoch FROM ts)::bigint AS t, prob, q FROM ai_predictions
             WHERE model_id=$1 AND ($2::bigint IS NULL OR ts >= to_timestamp($2)) AND ($3::bigint IS NULL OR ts <= to_timestamp($3))
             ORDER BY ts DESC LIMIT 50000""", row["id"], start, end)
     out = _ai_model(row)
-    out["predictions"] = [[p["t"], round(p["prob"], 5)] for p in reversed(preds)]
+    # [t, probabilité de hausse] ; fourchette : [t, probabilité, [prix 10 %, 25 %, 50 %, 75 %, 90 %]]
+    out["predictions"] = [[p["t"], round(p["prob"], 5)] + ([[float(x) for x in p["q"]]] if p["q"] else [])
+                          for p in reversed(preds)]
     return out
 
 

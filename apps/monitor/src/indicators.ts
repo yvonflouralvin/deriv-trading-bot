@@ -250,6 +250,85 @@ export const aiParamsOf = (p: Record<string, number>) => Object.fromEntries(aiPa
 export const aiModelName = (p: Record<string, number>) => MODEL_NAMES[Math.max(0, Math.min(MODEL_NAMES.length - 1, Math.round(p.model ?? AI_DEFAULTS.model)))]
 
 const pct = (v: number) => `${(100 * v).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} %`
+const fr = (v: number) => v.toLocaleString('fr-FR')
+
+/** Réglages des indicateurs IA calculés uniquement par le moteur (sans les options du calcul navigateur). */
+export function aiServerParamDefs(): IndicatorParam[] {
+  return aiParamDefs().filter((x) => !['source', 'train', 'hist'].includes(x.key))
+    .map((x) => (x.key === 'mem' ? { ...x, min: 500, max: 50000 } : x))
+}
+
+/** Indicateur « direction » (probabilité de hausse dans h bougies) : IA et IA multi-UT. */
+function aiDirection(b: Candle[], q: Record<string, number>, c: string[], label: string): IndicatorOutput {
+  const closed = b.slice(0, -1)
+  const r = aiResult(closed, q)
+  const ln: IndicatorLine = { name: '', color: c[0], kind: 'line', width: 2, hideLabel: false, data: [] }
+  const lines = [ln]
+  const name = `IA ${aiModelName(q)}${label}${q.source < 1 && !label ? ' serveur' : ''}`
+  if (r?.status) ln.name = `${name} : ${r.status}`
+  else if (!r) ln.name = `${name} : apprentissage…`
+  if (r) {
+    const s = r.stats
+    const nUp = Math.round(s.upRate * s.known), nDn = s.known - nUp
+    if (!r.status || s.known) ln.name = s.known ? `${name} ↑${q.h} · justesse ${pct(s.hits / s.known)} (${fr(s.known)})`
+      + (nUp && nDn ? ` · hausses vues ${pct(s.upHits / nUp)} · baisses vues ${pct(s.dnHits / nDn)}` : '')
+      + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${fr(s.confKnown)})` : ' · jamais confiant') : `${name} ↑${q.h}`
+    ln.data = r.prob.flatMap((v, i) => (v == null || i >= closed.length ? [] : [{
+      time: closed[i].time, value: 100 * v,
+      color: 100 * v >= q.seuil ? '#26a69a' : 100 * v <= 100 - q.seuil ? '#ef5350' : c[0],
+    }]))
+    // repère invisible : garde la zone seuil bas – seuil haut toujours visible dans le panneau
+    if (closed.length > 1) lines.push({ name: '', color: '#00000000', kind: 'line', hideLabel: true, data: [
+      { time: closed[0].time, value: 95 - q.seuil }, { time: closed[closed.length - 1].time, value: q.seuil + 5 }] })
+  }
+  if (lines.length < 2) lines.push({ name: '', color: '#00000000', kind: 'line', hideLabel: true, data: [] })
+  return { lines, levels: [100 - q.seuil, 50, q.seuil], precision: 1 }
+}
+
+/** Indicateur « fourchette de prix » : quantiles 10 / 25 / 50 / 75 / 90 % du prix dans h bougies, tracés à la bougie
+ *  visée (h bougies plus loin ; au-delà de la dernière bougie, à intervalles réguliers de l'UT). */
+function aiRange(b: Candle[], q: Record<string, number>, c: string[]): IndicatorOutput {
+  const closed = b.slice(0, -1)
+  const r = aiResult(closed, q)
+  const mk = (name: string, color: string, k: number, width = 1, dashed = false): IndicatorLine =>
+    ({ name, color, kind: 'line', width, dashed, hideLabel: k !== 2, data: [] })
+  // ordre : la médiane d'abord (étiquette et légende), puis 25 / 75 %, puis 10 / 90 %
+  const med = mk('', c[0], 2, 2, true)
+  const q25 = mk('25 %', c[1], 1), q75 = mk('75 %', c[1], 3), q10 = mk('10 %', c[2], 0), q90 = mk('90 %', c[2], 4)
+  const lines = [med, q25, q75, q10, q90], byK = [q10, q25, med, q75, q90]
+  const name = `IA fourchette ${aiModelName(q)} ↑${q.h}`
+  if (!r) { med.name = `${name} : apprentissage…`; return { lines } }
+  if (r.status) med.name = `${name} : ${r.status}`
+  const h = q.h, qs = r.quant ?? []
+  const steps = closed.slice(-6).map((x, i, a) => (i ? x.time - a[i - 1].time : Infinity))
+  const tf = Math.min(...steps) || 60
+  const lastT = closed.length ? closed[closed.length - 1].time : 0
+  // score : le prix réel (clôture h bougies plus tard) était-il dans les zones ?
+  let n = 0, in80 = 0, in50 = 0, sens = 0, nSens = 0
+  for (let i = 0; i < closed.length; i++) {
+    const v = qs[i]
+    if (!v) continue
+    const j = i + h
+    const at = j < closed.length ? closed[j].time : lastT + (j - closed.length + 1) * tf
+    v.forEach((x, k) => byK[k].data.push({ time: at, value: x }))
+    if (j >= closed.length) continue
+    const f = closed[j].close
+    n++; if (f >= v[0] && f <= v[4]) in80++; if (f >= v[1] && f <= v[3]) in50++
+    const p = r.prob[i]
+    if (p != null && f !== closed[i].close) { nSens++; if ((p > 0.5) === (f > closed[i].close)) sens++ }
+  }
+  // la même bougie visée peut l'être deux fois au-delà d'un week-end : on garde la dernière prévision
+  for (const l of lines) { const m = new Map(l.data.map((d) => [d.time, d])); l.data = [...m.values()].sort((x, y) => x.time - y.time) }
+  const lastV = qs[closed.length - 1], lastP = r.prob[closed.length - 1]
+  const digits = Math.max(2, String(closed[closed.length - 1]?.close ?? '').split('.')[1]?.length ?? 2)
+  const px = (v: number) => v.toFixed(digits)
+  if (!r.status || n) {
+    med.name = name + (n ? ` · dans la zone 80 % : ${pct(in80 / n)} · dans la zone 50 % : ${pct(in50 / n)} (${fr(n)})` : '')
+      + (nSens ? ` · sens ${pct(sens / nSens)}` : '')
+      + (lastV && lastP != null ? ` · maintenant : hausse ${pct(lastP)} / baisse ${pct(1 - lastP)}, 80 % entre ${px(lastV[0])} et ${px(lastV[4])}, médiane ${px(lastV[2])}` : '')
+  }
+  return { lines }
+}
 
 // ---- catalogue -----------------------------------------------------------------
 export const INDICATORS: IndicatorDef[] = [
@@ -422,32 +501,31 @@ export const INDICATORS: IndicatorDef[] = [
       + 'hausses et baisses pèsent autant à l’apprentissage, l’outil ne se contente pas de répéter la tendance. Aide à l’analyse, pas une certitude.',
     params: aiParamDefs(),
     colors: ['#b388ff'],
-    compute: (b, p, c) => {
-      const q = aiParamsOf(p), closed = b.slice(0, -1)
-      const r = aiResult(closed, q)
-      const ln: IndicatorLine = { name: '', color: c[0], kind: 'line', width: 2, hideLabel: false, data: [] }
-      const lines = [ln]
-      const where = q.source < 1 ? ' serveur' : ''
-      if (r?.status) ln.name = `IA ${aiModelName(q)}${where} : ${r.status}`
-      else if (!r) ln.name = `IA ${aiModelName(q)}${where} : apprentissage…`
-      if (r) {
-        const s = r.stats
-        const n = (v: number) => v.toLocaleString('fr-FR')
-        const nUp = Math.round(s.upRate * s.known), nDn = s.known - nUp
-        if (!r.status || s.known) ln.name = s.known ? `IA ${aiModelName(q)}${where} ↑${q.h} · justesse ${pct(s.hits / s.known)} (${n(s.known)})`
-          + (nUp && nDn ? ` · hausses vues ${pct(s.upHits / nUp)} · baisses vues ${pct(s.dnHits / nDn)}` : '')
-          + (s.confKnown ? ` · confiant ${pct(s.confHits / s.confKnown)} (${n(s.confKnown)})` : ' · jamais confiant') : `IA ${aiModelName(q)}${where} ↑${q.h}`
-        ln.data = r.prob.flatMap((v, i) => (v == null || i >= closed.length ? [] : [{
-          time: closed[i].time, value: 100 * v,
-          color: 100 * v >= q.seuil ? '#26a69a' : 100 * v <= 100 - q.seuil ? '#ef5350' : c[0],
-        }]))
-        // repère invisible : garde la zone seuil bas – seuil haut toujours visible dans le panneau
-        if (closed.length > 1) lines.push({ name: '', color: '#00000000', kind: 'line', hideLabel: true, data: [
-          { time: closed[0].time, value: 95 - q.seuil }, { time: closed[closed.length - 1].time, value: q.seuil + 5 }] })
-      }
-      if (lines.length < 2) lines.push({ name: '', color: '#00000000', kind: 'line', hideLabel: true, data: [] })
-      return { lines, levels: [100 - q.seuil, 50, q.seuil], precision: 1 }
-    },
+    compute: (b, p, c) => aiDirection(b, aiParamsOf(p), c, ''),
+  },
+  {
+    id: 'ia_mtf', name: 'IA multi-UT : direction du marché (avec les unités de temps supérieures)', short: 'IA multi-UT', placement: 'pane',
+    description: 'Comme « IA : direction du marché », mais le réseau voit aussi les unités de temps supérieures (les 3 suivantes : '
+      + 'pour M15, H1 / H4 / D1 ; pour H1, H4 / D1) : pour chacune, sa dernière bougie CLÔTURÉE (mouvement sur 1, 3 et 10 bougies, '
+      + 'position par rapport aux moyennes 20 et 50, RSI) et la position du prix actuel par rapport à elle. Aucune donnée future : '
+      + 'une bougie H4 n’est utilisée qu’une fois clôturée. Calcul par le moteur (serveur) uniquement. '
+      + 'Même lecture que l’indicateur IA : probabilité de hausse dans N bougies, justesse mesurée sans voir le futur.',
+    params: aiServerParamDefs(),
+    colors: ['#4dd0e1'],
+    compute: (b, p, c) => aiDirection(b, { ...aiParamsOf(p), source: 0, mtf: 1 }, c, ' multi-UT'),
+  },
+  {
+    id: 'ia_range', name: 'IA : fourchette de prix (où sera le prix dans N bougies)', short: 'IA fourchette', placement: 'overlay',
+    description: 'Le réseau prédit, à chaque bougie, la répartition du prix N bougies plus tard : la médiane (trait pointillé), '
+      + 'une zone où le prix a 50 % de chances de finir (traits pleins) et une zone à 80 % (traits fins). Les zones sont tracées '
+      + 'à l’endroit qu’elles visent (N bougies plus loin) : sur l’historique, on voit si le prix est bien resté dedans ; à droite, '
+      + 'la fourchette pour les N prochaines bougies. Le score « dans la zone 80 % » doit être proche de 80 % (sinon les zones sont '
+      + 'trop étroites ou trop larges) ; la probabilité de hausse / baisse est déduite de la fourchette. Apprentissage sans voir le futur, '
+      + 'calcul par le moteur (serveur). Sur le forex, la LARGEUR (l’amplitude attendue) est en général plus fiable que le sens.',
+    params: aiServerParamDefs().filter((x) => x.key !== 'balance' && x.key !== 'seuil')
+      .map((x) => (x.key === 'h' ? { ...x, label: 'Horizon : prix dans N bougies' } : x)),
+    colors: ['#ffb74d', '#ffb74d', '#ffe0b2'],
+    compute: (b, p, c) => aiRange(b, { ...aiParamsOf(p), source: 0, task: 1 }, c),
   },
   {
     id: 'volume', name: 'Volume (ticks)', short: 'Vol', placement: 'pane',
@@ -511,6 +589,7 @@ export function newIndicator(id: string): IndicatorInstance {
 
 export function indicatorLabel(i: IndicatorInstance): string {
   const d = indicatorDef(i.id)
+  if (d?.id === 'ia_mtf' || d?.id === 'ia_range') { const q = aiParamsOf(i.params); return `${d.short} (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée)` }
   if (d?.id === 'ia') { const q = aiParamsOf(i.params); return `IA (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée · ${q.source < 1 ? 'serveur' : 'navigateur'})` }
   return d ? `${d.short} (${d.params.map((p) => i.params[p.key]).join(', ')})` : i.id
 }
