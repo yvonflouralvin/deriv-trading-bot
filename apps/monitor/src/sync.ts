@@ -12,11 +12,11 @@ import type { SignalResult } from './signals'
 import type { Zone } from './zones'
 
 /** « tout » = graphique + outils (comme avant) ; « graphique » ou « outils » = un seul des deux */
-export type View = 'tout' | 'graphique' | 'outils'
+export type View = 'tout' | 'graphique' | 'outils' | 'backtest'
 
 export function currentView(): View {
   const v = new URLSearchParams(window.location.search).get('vue')
-  return v === 'graphique' || v === 'outils' ? v : 'tout'
+  return v === 'graphique' || v === 'outils' || v === 'backtest' ? v : 'tout'
 }
 
 export function viewUrl(v: View): string {

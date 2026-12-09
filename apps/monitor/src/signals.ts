@@ -16,6 +16,8 @@ export interface ToolSignal {
   label?: string                // nom court du motif (ex. « Avalement ») ; sinon le nom de l'outil
   exit?: { time: number; price: number; pips: number; kind: 'tp' | 'sl' }
   open?: boolean                // trade encore en cours sur la dernière bougie
+  tp?: number                   // niveaux de sortie (prix) du trade simulé
+  sl?: number
   mark?: boolean                // repère seulement (ex. signal de l'UT supérieure recherché) : ni trade ni bilan
 }
 
@@ -328,7 +330,7 @@ function confirmTool(b: Candle[], p: Record<string, number>, pip: number): RawSi
   const steps = b.slice(-6).map((x, i, a) => (i ? x.time - a[i - 1].time : Infinity))
   const tf = Math.min(...steps) || 60
   if (tf >= big) return []                          // l'UT du graphique doit être plus petite
-  const hb = closedCandles(aiContext().symbol, big)
+  const hb = closedCandles(aiContext().symbol, big, b[0].time - 60 * big)
   if (!hb || hb.length < 30) return []
   // signaux de l'UT supérieure (connus à la clôture de leur bougie)
   const ups: { known: number; side: 'up' | 'down'; label: string; detail: string }[] = []
@@ -460,6 +462,8 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
     // niveaux de sortie (prix) : ceux de la figure si demandés et du bon côté, sinon en pips
     const tpPx = q.figTp && r.target != null && sign * (r.target - entry) > 0 ? r.target : tp != null ? entry + sign * tp : null
     const slPx = q.figSl && r.stop != null && sign * (entry - r.stop) > 0 ? r.stop : sl != null ? entry - sign * sl : null
+    if (tpPx != null) sig.tp = tpPx
+    if (slPx != null) sig.sl = slPx
     let j = r.i + 1
     if (tpPx != null || slPx != null) {
       for (; j < bars.length; j++) {

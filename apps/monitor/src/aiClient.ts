@@ -22,18 +22,26 @@ export function setAiContext(symbol: string, tf: number) { ctx = { symbol, tf } 
 export const aiContext = () => ctx
 
 // ---- bougies d'une AUTRE unité de temps (ex. H4 lue depuis un graphique M5), CLÔTURÉES seulement ----------------
-// Les 500 dernières, rechargées au plus toutes les 60 s ; l'évènement « ia-pret » redemande un rendu à l'arrivée.
-const otherBars = new Map<string, { bars: Candle[]; at: number; busy: boolean }>()
-export function closedCandles(symbol: string, tf: number): Candle[] | null {
+// Les 500 dernières (ou depuis `from` si on remonte plus loin, ex. backtest), rechargées au plus toutes les 60 s ;
+// l'évènement « ia-pret » redemande un rendu à l'arrivée.
+const otherBars = new Map<string, { bars: Candle[]; at: number; busy: boolean; from: number }>()
+export function closedCandles(symbol: string, tf: number, from = Infinity): Candle[] | null {
   if (!symbol) return null
   const key = `${symbol}|${tf}`
   let e = otherBars.get(key)
-  if (!e) { e = { bars: [], at: 0, busy: false }; otherBars.set(key, e) }
-  if (!e.busy && Date.now() - e.at > 60000) {
-    const st = e
+  if (!e) { e = { bars: [], at: 0, busy: false, from: Infinity }; otherBars.set(key, e) }
+  if (!e.busy && (from < e.from || Date.now() - e.at > 60000)) {
+    const st = e, want = Math.min(from, st.from)
     st.busy = true; st.at = Date.now()
-    api.candles(symbol, tf, undefined, 500).then((got) => { st.bars = got })
-      .catch((err) => console.warn('bougies de l\'UT supérieure indisponibles', err))
+    ;(async () => {
+      let got = await api.candles(symbol, tf, undefined, 500)
+      while (got.length && got[0].time > want) {             // remonter l'historique par pages de 5000
+        const older = await api.candles(symbol, tf, got[0].time, 5000)
+        got = [...older, ...got]
+        if (older.length < 5000) break
+      }
+      st.bars = got; st.from = want
+    })().catch((err) => console.warn('bougies de l\'UT supérieure indisponibles', err))
       .finally(() => { st.busy = false; ready() })
   }
   const now = Date.now() / 1000
