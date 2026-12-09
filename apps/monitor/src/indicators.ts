@@ -287,7 +287,7 @@ function aiDirection(b: Candle[], q: Record<string, number>, c: string[], label:
 
 /** Indicateur « fourchette de prix » : quantiles 10 / 25 / 50 / 75 / 90 % du prix dans h bougies, tracés à la bougie
  *  visée (h bougies plus loin ; au-delà de la dernière bougie, à intervalles réguliers de l'UT). */
-function aiRange(b: Candle[], q: Record<string, number>, c: string[]): IndicatorOutput {
+function aiRange(b: Candle[], q: Record<string, number>, c: string[], label = ''): IndicatorOutput {
   const closed = b.slice(0, -1)
   const r = aiResult(closed, q)
   const mk = (name: string, color: string, k: number, width = 1, dashed = false): IndicatorLine =>
@@ -296,7 +296,7 @@ function aiRange(b: Candle[], q: Record<string, number>, c: string[]): Indicator
   const med = mk('', c[0], 2, 2, true)
   const q25 = mk('25 %', c[1], 1), q75 = mk('75 %', c[1], 3), q10 = mk('10 %', c[2], 0), q90 = mk('90 %', c[2], 4)
   const lines = [med, q25, q75, q10, q90], byK = [q10, q25, med, q75, q90]
-  const name = `IA fourchette ${aiModelName(q)} ↑${q.h}`
+  const name = `IA fourchette${label} ${aiModelName(q)} ↑${q.h}`
   if (!r) { med.name = `${name} : apprentissage…`; return { lines } }
   if (r.status) med.name = `${name} : ${r.status}`
   const h = q.h, qs = r.quant ?? []
@@ -528,6 +528,17 @@ export const INDICATORS: IndicatorDef[] = [
     compute: (b, p, c) => aiRange(b, { ...aiParamsOf(p), source: 0, task: 1 }, c),
   },
   {
+    id: 'ia_range_mtf', name: 'IA multi-UT : fourchette de prix (avec les unités de temps supérieures)', short: 'IA fourchette multi-UT', placement: 'overlay',
+    description: 'Comme « IA : fourchette de prix » (médiane, zones 50 % et 80 % du prix dans N bougies, score de couverture, '
+      + 'probabilité de hausse / baisse), mais le réseau voit aussi les unités de temps supérieures (les 3 suivantes : pour M15, '
+      + 'H1 / H4 / D1 ; pour H1, H4 / D1), uniquement leurs bougies CLÔTURÉES, comme « IA multi-UT : direction ». '
+      + 'Calcul par le moteur (serveur).',
+    params: aiServerParamDefs().filter((x) => x.key !== 'balance' && x.key !== 'seuil')
+      .map((x) => (x.key === 'h' ? { ...x, label: 'Horizon : prix dans N bougies' } : x)),
+    colors: ['#4dd0e1', '#4dd0e1', '#b2ebf2'],
+    compute: (b, p, c) => aiRange(b, { ...aiParamsOf(p), source: 0, task: 1, mtf: 1 }, c, ' multi-UT'),
+  },
+  {
     id: 'volume', name: 'Volume (ticks)', short: 'Vol', placement: 'pane',
     description: 'Volume en ticks : nombre de changements de prix pendant la bougie (Deriv ne donne pas de volume réel). '
       + 'Mesure l’activité du marché. Connu seulement depuis le début de l’enregistrement des ticks.',
@@ -589,7 +600,7 @@ export function newIndicator(id: string): IndicatorInstance {
 
 export function indicatorLabel(i: IndicatorInstance): string {
   const d = indicatorDef(i.id)
-  if (d?.id === 'ia_mtf' || d?.id === 'ia_range') { const q = aiParamsOf(i.params); return `${d.short} (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée)` }
+  if (d?.id === 'ia_mtf' || d?.id === 'ia_range' || d?.id === 'ia_range_mtf') { const q = aiParamsOf(i.params); return `${d.short} (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée)` }
   if (d?.id === 'ia') { const q = aiParamsOf(i.params); return `IA (${aiModelName(q)} · ↑ ${q.h} bougies · ${q.n} en entrée · ${q.source < 1 ? 'serveur' : 'navigateur'})` }
   return d ? `${d.short} (${d.params.map((p) => i.params[p.key]).join(', ')})` : i.id
 }
