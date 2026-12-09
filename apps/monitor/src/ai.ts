@@ -28,6 +28,8 @@ export interface AiParams {
   balance: number    // 1 = hausses et baisses pèsent autant à l'apprentissage (neutralise la tendance de fond)
   extra: number      // 1 = entrées en plus : MACD, Bollinger, jour de la semaine
   source: number     // 0 = calcul par le moteur (serveur), 1 = dans le navigateur
+  task?: number      // 1 = fourchette de prix (serveur seulement)
+  mtf?: number       // 1 = entrées multi-UT (serveur seulement)
   l2?: number        // régularisation (interne)
 }
 
@@ -66,6 +68,7 @@ export interface AiResult {
   models: number
   status?: string        // calcul serveur pas encore prêt (ou en erreur) : message à afficher
   server?: boolean       // probabilités calculées par le moteur
+  quant?: (number[] | null)[]   // fourchette : prix des quantiles 10 / 25 / 50 / 75 / 90 % dans h bougies
 }
 
 /** Statistiques de justesse de probabilités déjà calculées (prob[i] correspond à bars[i]). */

@@ -7,6 +7,13 @@ Apprentissage « walk-forward » (aucune donnée future) : le réseau utilisé �
 k ≤ i, uniquement sur des exemples dont le résultat était connu à k (exemple j retenu si j + h ≤ k).
 
 Réseaux (paramètre model) : 0 logistique, 1 dense 16, 2 dense 32-16, 3 dense 64-32-16, 4 CNN 1D, 5 LSTM.
+
+Options (shared/ai_params.py) :
+- mtf = 1 : entrées en plus tirées des unités de temps supérieures (dernière bougie supérieure CLÔTURÉE à la clôture
+  de la bougie i, voir higher_features) ;
+- task = 1 : « fourchette de prix » : le réseau prédit les quantiles 10 / 25 / 50 / 75 / 90 % du mouvement
+  (clôture dans h bougies − clôture actuelle, en ATR), appris avec la perte « pinball » ; la probabilité de hausse
+  en est déduite (fonction de répartition interpolée en 0).
 """
 
 from __future__ import annotations
@@ -16,7 +23,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ai_params import CNN, MODEL_NAMES, normalize  # noqa: F401  (réglages communs avec l'API)
+from ai_params import CNN, MODEL_NAMES, QUANTILES, higher_tfs, normalize  # noqa: F401  (réglages communs avec l'API)
 
 DENSE = [[], [16], [32, 16], [64, 32, 16]]
 LSTM, F_CNN, H_LSTM, HEAD, SEQ = 5, 8, 8, 16, 6
@@ -34,7 +41,61 @@ def _ema(v: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
-def features(t: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, N: int, extra: bool):
+def _wilder(o, h, l, c):
+    """ATR (14) et RSI (14) de Wilder (NaN pendant le démarrage)."""
+    n = len(c)
+    prev = np.concatenate([[c[0]], c[:-1]])
+    tr = np.maximum(h - l, np.maximum(np.abs(h - prev), np.abs(l - prev)))
+    atr = np.full(n, np.nan); rsi = np.full(n, np.nan)
+    a = None; g = lo = 0.0
+    for i in range(1, n):
+        a = tr[i] if a is None else (a * 13 + tr[i]) / 14
+        d = c[i] - c[i - 1]
+        up, dn = max(d, 0.0), max(-d, 0.0)
+        if i <= 14:
+            g += up / 14; lo += dn / 14
+        else:
+            g = (g * 13 + up) / 14; lo = (lo * 13 + dn) / 14
+        if i >= 14:
+            atr[i] = a
+            rsi[i] = 100.0 if lo == 0 else 100 - 100 / (1 + g / lo)
+    return atr, rsi
+
+
+HTF_D = 7          # entrées par unité de temps supérieure
+
+
+def higher_features(t, c, tf: int, higher: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]):
+    """Entrées « multi-UT » pour chaque bougie i de l'UT `tf` : pour chaque UT supérieure, sa dernière bougie
+    CLÔTURÉE au moment où i se clôture (début + durée ≤ t[i] + tf) : mouvement sur 1, 3 et 10 bougies supérieures,
+    écart à sa moyenne 20, écart moyenne 20 − moyenne 50 (en ATR de cette UT), RSI, et position du prix actuel par
+    rapport à la clôture de cette bougie. NaN si l'historique de l'UT supérieure est trop court."""
+    n = len(c)
+    out = np.full((n, HTF_D * len(higher)), np.nan)
+    for k, (TF, tH, oH, hH, lH, cH) in enumerate(higher):
+        if len(cH) < 60:
+            continue
+        atr, rsi = _wilder(oH, hH, lH, cH)
+        cs = np.concatenate([[0.0], np.cumsum(cH)])
+        F = np.full((len(cH), HTF_D - 1), np.nan)
+        for j in range(50, len(cH)):
+            A = atr[j]
+            if not A > 0:
+                continue
+            m20 = (cs[j + 1] - cs[j - 19]) / 20; m50 = (cs[j + 1] - cs[j - 49]) / 50
+            F[j] = [(cH[j] - cH[j - 1]) / A, (cH[j] - cH[j - 3]) / A, (cH[j] - cH[j - 10]) / A,
+                    (cH[j] - m20) / A, (m20 - m50) / A, rsi[j] / 100 - 0.5]
+        idx = np.searchsorted(tH + TF, t + tf, side="right") - 1      # dernière bougie supérieure clôturée
+        okk = idx >= 0
+        sel = idx[okk]
+        out[okk, HTF_D * k:HTF_D * k + HTF_D - 1] = F[sel]
+        A = atr[sel]
+        out[okk, HTF_D * k + HTF_D - 1] = np.where(A > 0, (c[okk] - cH[sel]) / np.where(A > 0, A, 1), np.nan)
+    return out
+
+
+def features(t: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, N: int, extra: bool,
+             mtf: np.ndarray | None = None):
     """Matrice des entrées (une ligne par bougie ; NaN si l'historique est trop court). Ligne i : bars[0..i] seulement.
     Mêmes valeurs que features() dans ai.ts : N blocs de 6 (de la plus ancienne à la plus récente), puis le contexte."""
     n = len(c)
@@ -60,6 +121,8 @@ def features(t: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.n
     cs = np.concatenate([[0.0], np.cumsum(c)]); cs2 = np.concatenate([[0.0], np.cumsum(c * c)])
     macd = _ema(c, 12) - _ema(c, 26); sig = _ema(macd, 9)
     d = SEQ * N + 10 + (6 if extra else 0)
+    if mtf is not None:
+        d += mtf.shape[1]
     X = np.full((n, d), np.nan)
     hours = ((t % 86400) / 3600.0)
     days = ((t // 86400) + 4) % 7                # 0 = dimanche, comme getUTCDay()
@@ -79,6 +142,10 @@ def features(t: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.n
             sd = math.sqrt(max(0.0, (cs2[i + 1] - cs2[i - 19]) / 20 - m20 * m20))
             ctx += [macd[i] / A, (macd[i] - sig[i]) / A, (c[i] - m20) / (4 * sd) if sd > 0 else 0.0, 4 * sd / A,
                     math.sin(2 * math.pi * days[i] / 7), math.cos(2 * math.pi * days[i] / 7)]
+        if mtf is not None:
+            if np.isnan(mtf[i]).any():
+                continue
+            ctx += list(mtf[i])
         X[i, :SEQ * N] = seq
         X[i, SEQ * N:] = ctx
     return X
@@ -104,23 +171,26 @@ class Net:
         return np.clip((F - self.mu) / self.sd, -5, 5)
 
 
-def new_net(kind: int, N: int, F: np.ndarray, rng: np.random.Generator) -> Net:
+def new_net(kind: int, N: int, F: np.ndarray, rng: np.random.Generator, K: int = 1) -> Net:
+    """K = nombre de sorties (1 : direction ; 5 : quantiles). Avec K = 1 les poids ont exactement la forme d'origine
+    (réseaux déjà sauvegardés compatibles)."""
     d = F.shape[1]
+    Wo_shape = (HEAD,) if K == 1 else (HEAD, K)
     U = lambda shape, fan, small=False: (rng.random(shape) * 2 - 1) * math.sqrt(6 / fan) * (0.1 if small else 1)
     ctx = d - SEQ * N
     if kind == CNN:
         Uh = F_CNN + ctx
-        P = [U((F_CNN, SEQ * 3), SEQ * 3), U((F_CNN, F_CNN * 3), F_CNN * 3), U((HEAD, Uh), Uh), U((HEAD,), HEAD, True),
-             np.zeros(F_CNN), np.zeros(F_CNN), np.zeros(HEAD), np.zeros(1)]
+        P = [U((F_CNN, SEQ * 3), SEQ * 3), U((F_CNN, F_CNN * 3), F_CNN * 3), U((HEAD, Uh), Uh), U(Wo_shape, HEAD, True),
+             np.zeros(F_CNN), np.zeros(F_CNN), np.zeros(HEAD), np.zeros(K)]
         nW = 4
     elif kind == LSTM:
         Uh = H_LSTM + ctx
         bg = np.zeros(4 * H_LSTM); bg[H_LSTM:2 * H_LSTM] = 1.0          # porte d'oubli ouverte au départ
         P = [U((4 * H_LSTM, SEQ), (SEQ + H_LSTM) * 3), U((4 * H_LSTM, H_LSTM), (SEQ + H_LSTM) * 3), U((HEAD, Uh), Uh),
-             U((HEAD,), HEAD, True), bg, np.zeros(HEAD), np.zeros(1)]
+             U(Wo_shape, HEAD, True), bg, np.zeros(HEAD), np.zeros(K)]
         nW = 4
     else:
-        sizes = [d, *DENSE[kind], 1]
+        sizes = [d, *DENSE[kind], K]
         W = [U((sizes[k + 1], sizes[k]), sizes[k], k == len(sizes) - 2) for k in range(len(sizes) - 1)]
         P = W + [np.zeros(sizes[k + 1]) for k in range(len(sizes) - 1)]
         nW = len(W)
@@ -130,13 +200,28 @@ def new_net(kind: int, N: int, F: np.ndarray, rng: np.random.Generator) -> Net:
 
 def _head_fwd(Wh, bh, Wo, bo, u):
     hh = np.maximum(u @ Wh.T + bh, 0)
-    return hh @ Wo + bo[0], hh
+    if Wo.ndim == 1:
+        return hh @ Wo + bo[0], hh
+    return hh @ Wo + bo, hh
 
 
 def _head_bwd(dz, Wh, Wo, u, hh, need):
-    """renvoie gWh, gbh, gWo, gbo, du[:, :need]"""
-    dh = np.outer(dz, Wo) * (hh > 0)
-    return dh.T @ u, dh.sum(0), hh.T @ dz, np.array([dz.sum()]), dh @ Wh[:, :need]
+    """renvoie gWh, gbh, gWo, gbo, du[:, :need] (dz : (B,) pour une sortie, (B, K) pour plusieurs)"""
+    if Wo.ndim == 1:
+        dh = np.outer(dz, Wo) * (hh > 0)
+        return dh.T @ u, dh.sum(0), hh.T @ dz, np.array([dz.sum()]), dh @ Wh[:, :need]
+    dh = (dz @ Wo.T) * (hh > 0)
+    return dh.T @ u, dh.sum(0), hh.T @ dz, dz.sum(0), dh @ Wh[:, :need]
+
+
+TAUS = np.array(QUANTILES)
+
+
+def _dloss(z, y, w):
+    """Dérivée de la perte par rapport aux sorties : logistique (1 sortie) ou pinball (quantiles, y en ATR)."""
+    if z.ndim == 1:
+        return (_sig(z) - y) * w
+    return ((z > y[:, None]).astype(float) - TAUS) * w[:, None]
 
 
 def forward(m: Net, X: np.ndarray, y: np.ndarray | None = None, w: np.ndarray | None = None):
@@ -159,7 +244,7 @@ def forward(m: Net, X: np.ndarray, y: np.ndarray | None = None, w: np.ndarray | 
         z, hh = _head_fwd(Wh, bh, Wo, bo, u)
         if y is None:
             return z
-        dz = (_sig(z) - y) * w
+        dz = _dloss(z, y, w)
         gWh, gbh, gWo, gbo, du = _head_bwd(dz, Wh, Wo, u, hh, F_CNN)
         da2 = np.repeat(du[:, None, :] / T2, T2, 1) * (a2 > 0)
         gC2r = np.einsum("btf,btj->fj", da2, p2); gc2b = da2.sum((0, 1))
@@ -187,7 +272,7 @@ def forward(m: Net, X: np.ndarray, y: np.ndarray | None = None, w: np.ndarray | 
         z, hh = _head_fwd(Wh, bh, Wo, bo, u)
         if y is None:
             return z
-        dz = (_sig(z) - y) * w
+        dz = _dloss(z, y, w)
         gWh, gbh, gWo, gbo, dh = _head_bwd(dz, Wh, Wo, u, hh, H)
         dc = np.zeros((B, H)); gWx = np.zeros_like(Wx); gWr = np.zeros_like(Wr); gbg = np.zeros_like(bg)
         for t in range(N - 1, -1, -1):
@@ -205,10 +290,12 @@ def forward(m: Net, X: np.ndarray, y: np.ndarray | None = None, w: np.ndarray | 
     for k in range(L):
         zk = acts[-1] @ P[k].T + P[L + k]
         acts.append(np.maximum(zk, 0) if k < L - 1 else zk)
-    z = acts[-1][:, 0]
+    z = acts[-1][:, 0] if acts[-1].shape[1] == 1 else acts[-1]
     if y is None:
         return z
-    delta = ((_sig(z) - y) * w)[:, None]
+    delta = _dloss(z, y, w)
+    if delta.ndim == 1:
+        delta = delta[:, None]
     gW, gB = [None] * L, [None] * L
     for k in range(L - 1, -1, -1):
         gW[k] = delta.T @ acts[k]; gB[k] = delta.sum(0)
@@ -221,8 +308,11 @@ def train(m: Net, F: np.ndarray, y: np.ndarray, epochs: int, seed: int, l2: floa
     """Adam par mini-lots de 32 ; pénalité L2 allégée quand les exemples sont nombreux (× min(1, 1 500 / n)) ;
     avec `balance`, hausses et baisses pèsent autant. Poursuit l'apprentissage de `m` (modifié sur place)."""
     rng = np.random.default_rng(seed)
-    pup = float(np.clip(y.mean(), 0.05, 0.95))
-    wt = np.where(y == 1, 0.5 / pup, 0.5 / (1 - pup)) if balance else np.ones(len(y))
+    if m.P[-1].shape[0] > 1:                   # quantiles : pas de pondération hausse / baisse
+        wt = np.ones(len(y))
+    else:
+        pup = float(np.clip(y.mean(), 0.05, 0.95))
+        wt = np.where(y == 1, 0.5 / pup, 0.5 / (1 - pup)) if balance else np.ones(len(y))
     l2 = l2 * min(1.0, 1500 / len(y))
     X = m.x(F)
     if not m.adam:
@@ -245,7 +335,24 @@ def train(m: Net, F: np.ndarray, y: np.ndarray, epochs: int, seed: int, l2: floa
 
 
 def predict(nets: list[Net], F: np.ndarray) -> np.ndarray:
+    """Direction : probabilités de hausse (B,). Quantiles : mouvements en ATR (B, K), rangés par ordre croissant."""
+    if nets[0].P[-1].shape[0] > 1:
+        return np.sort(np.mean([forward(n, n.x(F)) for n in nets], 0), 1)
     return np.mean([_sig(forward(n, n.x(F))) for n in nets], 0)
+
+
+def prob_up(qz: np.ndarray) -> float:
+    """Probabilité de hausse déduite des quantiles (mouvement > 0) : répartition interpolée linéairement entre les
+    quantiles, prolongée aux extrémités avec la pente voisine, bornée à 2–98 %."""
+    z = list(qz); tau = list(TAUS)
+    if z[0] >= 0:
+        cdf0 = tau[0] - (tau[1] - tau[0]) * z[0] / max(z[1] - z[0], 1e-9)
+    elif z[-1] <= 0:
+        cdf0 = tau[-1] + (tau[-1] - tau[-2]) * (-z[-1]) / max(z[-1] - z[-2], 1e-9)
+    else:
+        k = next(j for j in range(1, len(z)) if z[j] >= 0)
+        cdf0 = tau[k - 1] + (tau[k] - tau[k - 1]) * (0 - z[k - 1]) / max(z[k] - z[k - 1], 1e-12)
+    return float(min(0.98, max(0.02, 1 - cdf0)))
 
 
 def clone(n: Net) -> Net:
@@ -269,7 +376,7 @@ def fit(F, y, ok, q: dict, k: int, kt: int, prev: State | None) -> State:
     for s in range(q["ens"]):
         seed = 1 + s * 7919 + k
         if prev is None:
-            net = new_net(q["model"], q["n"], Fk, np.random.default_rng(seed))
+            net = new_net(q["model"], q["n"], Fk, np.random.default_rng(seed), len(QUANTILES) if q.get("task") else 1)
             ep = q["epochs"]
         else:
             net = clone(prev.nets[s])
@@ -278,21 +385,38 @@ def fit(F, y, ok, q: dict, k: int, kt: int, prev: State | None) -> State:
     return State(out, kt)
 
 
-def labels(c: np.ndarray, X: np.ndarray, h: int):
+def labels(c: np.ndarray, X: np.ndarray, h: int, atr: np.ndarray | None = None):
+    """Direction (atr absent) : 1 si la clôture h bougies plus tard est plus haute (égalités écartées).
+    Quantiles : mouvement en ATR, (c[i+h] − c[i]) / ATR[i]."""
     n = len(c)
-    y = np.zeros(n, dtype=np.int64); ok = np.zeros(n, dtype=bool)
+    ok = np.zeros(n, dtype=bool)
     fut = np.full(n, np.nan); fut[:n - h] = c[h:]
-    valid = ~np.isnan(X).any(1) & ~np.isnan(fut) & (fut != c)
-    y[valid] = (fut[valid] > c[valid]).astype(np.int64)
+    valid = ~np.isnan(X).any(1) & ~np.isnan(fut)
+    if atr is not None:
+        y = np.zeros(n)
+        valid &= atr > 0
+        y[valid] = (fut[valid] - c[valid]) / atr[valid]
+    else:
+        y = np.zeros(n, dtype=np.int64)
+        valid &= fut != c
+        y[valid] = (fut[valid] > c[valid]).astype(np.int64)
     ok[valid] = True
     return y, ok
 
 
-def run(t, o, h, l, c, q: dict, start: int, state: State | None = None, min_train: int = 300):
-    """Probabilités pour les bougies d'indice ≥ start (None avant). Réapprend toutes les `retrain` bougies.
-    `state` : réseaux déjà appris (reprise) ; renvoie (probas, état final)."""
-    X = features(t, o, h, l, c, q["n"], q["extra"] == 1)
-    y, ok = labels(c, X, q["h"])
+def run(t, o, h, l, c, q: dict, start: int, state: State | None = None, min_train: int = 300,
+        tf: int = 0, higher: list | None = None):
+    """Prédictions pour les bougies d'indice ≥ start (None avant). Réapprend toutes les `retrain` bougies.
+    `state` : réseaux déjà appris (reprise) ; renvoie (prédictions, état final).
+    Direction : probabilité de hausse. Fourchette (task = 1) : (probabilité de hausse, [prix des quantiles]).
+    `higher` (option mtf) : bougies des UT supérieures, [(tf, t, o, h, l, c), …]."""
+    mtf = higher_features(t, c, tf, higher) if q.get("mtf") and higher else None
+    if q.get("mtf") and mtf is None:
+        mtf = np.full((len(c), 0), np.nan)
+    X = features(t, o, h, l, c, q["n"], q["extra"] == 1, mtf)
+    quant = bool(q.get("task"))
+    atr = _wilder(o, h, l, c)[0] if quant else None
+    y, ok = labels(c, X, q["h"], atr)
     n = len(c)
     prob: list[float | None] = [None] * n
     have = ~np.isnan(X).any(1)
@@ -306,5 +430,9 @@ def run(t, o, h, l, c, q: dict, start: int, state: State | None = None, min_trai
                 continue
             st = fit(X, y, ok, q, i, int(t[i]), st)
             k = i
-        prob[i] = float(predict(st.nets, X[i:i + 1])[0])
+        out = predict(st.nets, X[i:i + 1])[0]
+        if quant:
+            prob[i] = (prob_up(out), [float(c[i] + v * atr[i]) for v in out])
+        else:
+            prob[i] = float(out)
     return prob, st

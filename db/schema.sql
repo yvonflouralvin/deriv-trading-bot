@@ -408,3 +408,5 @@ CREATE TRIGGER ai_models_changed
     FOR EACH ROW EXECUTE FUNCTION notify_ai_models();
 -- réseaux appris (sérialisés) : un redémarrage du moteur reprend sans réapprendre
 ALTER TABLE ai_models ADD COLUMN IF NOT EXISTS state bytea;
+-- IA « fourchette de prix » : prix des quantiles 10 / 25 / 50 / 75 / 90 % attendus dans h bougies
+ALTER TABLE ai_predictions ADD COLUMN IF NOT EXISTS q real[];

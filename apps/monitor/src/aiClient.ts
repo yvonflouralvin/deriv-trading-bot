@@ -81,11 +81,12 @@ const plain = (x: AiBar): AiBar => ({ time: x.time, open: x.open, high: x.high, 
 // ---- calcul par le moteur (serveur) ----------------------------------------------------------------
 // Les réglages qui changent l'apprentissage sont envoyés à l'API, qui crée la configuration si besoin ;
 // le moteur enregistre une probabilité par bougie clôturée. On ne redemande que ce qui manque.
-const SERVER_KEYS = ['model', 'h', 'n', 'balance', 'extra', 'ens', 'epochs', 'retrain', 'mem'] as const
+// task = 1 : fourchette de prix ; mtf = 1 : entrées multi-UT (indicateurs « IA multi-UT » et « IA fourchette »)
+const SERVER_KEYS = ['model', 'h', 'n', 'balance', 'extra', 'ens', 'epochs', 'retrain', 'mem', 'task', 'mtf'] as const
 const STATUS_TEXT: Record<string, string> = {
   pending: 'en attente du moteur…', training: 'apprentissage sur le serveur…',
 }
-interface Srv { preds: Map<number, number>; status: string; error: string | null; at: number; busy: boolean; from: number; lastT: number }
+interface Srv { preds: Map<number, number>; quant: Map<number, number[]>; status: string; error: string | null; at: number; busy: boolean; from: number; lastT: number }
 const srv = new Map<string, Srv>()
 
 function serverResult(bars: AiBar[], params: Partial<AiParams>): AiResult | null {
@@ -95,7 +96,7 @@ function serverResult(bars: AiBar[], params: Partial<AiParams>): AiResult | null
   for (const k of SERVER_KEYS) if (params[k] != null) q[k] = params[k] as number
   const key = JSON.stringify([symbol, tf, q])
   let e = srv.get(key)
-  if (!e) { e = { preds: new Map(), status: 'pending', error: null, at: 0, busy: false, from: Infinity, lastT: 0 }; srv.set(key, e) }
+  if (!e) { e = { preds: new Map(), quant: new Map(), status: 'pending', error: null, at: 0, busy: false, from: Infinity, lastT: 0 }; srv.set(key, e) }
   const first = bars[0].time, last = bars[bars.length - 1].time
   const stale = e.status !== 'ready' || last > e.lastT || first < e.from
   if (!e.busy && stale && Date.now() - e.at > (e.at === 0 ? 0 : 15000)) {
@@ -104,7 +105,7 @@ function serverResult(bars: AiBar[], params: Partial<AiParams>): AiResult | null
     // tout depuis la 1re bougie affichée la première fois (ou si l'on a remonté le temps), sinon seulement la suite
     const start = first < st.from || st.status !== 'ready' ? first : st.lastT + 1
     api.aiPredictions({ symbol, tf, ...q, start }).then((r) => {
-      for (const [t, p] of r.predictions) { st.preds.set(t, p); if (t > st.lastT) st.lastT = t }
+      for (const [t, p, qq] of r.predictions) { st.preds.set(t, p); if (qq) st.quant.set(t, qq); if (t > st.lastT) st.lastT = t }
       if (start === first) st.from = Math.min(st.from, first)
       st.status = r.status; st.error = r.error
     }).catch((err) => { st.status = 'error'; st.error = String(err) })
@@ -113,7 +114,8 @@ function serverResult(bars: AiBar[], params: Partial<AiParams>): AiResult | null
   const prob = bars.map((x) => e.preds.get(x.time) ?? null)
   const status = e.status === 'ready' ? undefined
     : STATUS_TEXT[e.status] ?? (e.error ? `erreur : ${e.error}` : e.status)
-  return { prob, stats: statsOf(bars, prob, params.h ?? 6, params.seuil ?? 60), models: 0, status, server: true }
+  const quant = params.task ? bars.map((x) => e.quant.get(x.time) ?? null) : undefined
+  return { prob, stats: statsOf(bars, prob, params.h ?? 6, params.seuil ?? 60), models: 0, status, server: true, quant }
 }
 
 /** Probabilités IA pour ces bougies CLÔTURÉES du graphique (voir ai.ts) ; prob[i] correspond à bars[i].
