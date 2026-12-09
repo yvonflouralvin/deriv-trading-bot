@@ -187,8 +187,9 @@ function IndicatorsTab(p: Props) {
       </div>
       <p className="muted small">{indicatorDef(pick)?.description}</p>
       <ZonesCard {...p} />
-      <div className="tb-title">Indicateurs ajoutés ({p.indicators.length})</div>
-      {p.indicators.length === 0 && <p className="muted">Aucun indicateur sur le graphique.</p>}
+      <div className="tb-title">Indicateurs de {p.symbol} ({p.indicators.length})</div>
+      <p className="muted small">Chaque actif garde ses propres indicateurs (et ses outils de signaux).</p>
+      {p.indicators.length === 0 && <p className="muted">Aucun indicateur sur ce graphique.</p>}
       {p.indicators.map((i) => {
         const d = indicatorDef(i.id)
         if (!d) return null
@@ -259,7 +260,7 @@ function SignalsTab(p: Props) {
         <button className="primary" onClick={() => { const n = newSignalTool(pick); p.onSignalTools([...p.signalTools, n]); toggle(n.uid) }}>+ Ajouter</button>
       </div>
       <p className="muted small">{signalToolDef(pick)?.description}</p>
-      <div className="tb-title">Outils de signaux ({p.signalTools.length})</div>
+      <div className="tb-title">Outils de signaux de {p.symbol} ({p.signalTools.length})</div>
       {p.signalTools.length === 0 && <p className="muted">Aucun outil. Ajoutez-en un pour afficher ses signaux sur le graphique.</p>}
       {p.signalTools.map((s) => {
         const d = signalToolDef(s.id)

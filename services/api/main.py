@@ -288,7 +288,7 @@ def symbol_currencies(symbol: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 # IA « direction du marché » calculée par le moteur (services/engine/ai)
 # --------------------------------------------------------------------------- #
-AI_MAX_MODELS = int(os.getenv("AI_MAX_MODELS", "20"))
+AI_MAX_MODELS = int(os.getenv("AI_MAX_MODELS", "30"))
 
 
 def _ai_model(r) -> dict:
@@ -313,9 +313,15 @@ async def ai_predictions(request: Request, symbol: str, tf: int, start: int | No
             await con.execute("SELECT pg_advisory_xact_lock(424243)")
             active = await con.fetchval("SELECT count(*) FROM ai_models WHERE enabled")
             if active >= AI_MAX_MODELS:
-                return {"id": None, "status": "refused", "predictions": [], "params": q,
-                        "error": f"trop de configurations IA actives sur le serveur ({AI_MAX_MODELS}) : "
-                                 "réutilisez des réglages existants ou attendez qu'une configuration se mette en pause"}
+                # limite atteinte : on met en pause les configurations consultées le moins récemment (pas dans la
+                # dernière demi-heure) ; elles reprennent dès qu'on les réaffiche
+                freed = await con.fetch("""UPDATE ai_models SET enabled = false WHERE id IN (
+                        SELECT id FROM ai_models WHERE enabled AND last_requested < now() - interval '30 minutes'
+                        ORDER BY last_requested LIMIT $1) RETURNING id""", active - AI_MAX_MODELS + 1)
+                if len(freed) < active - AI_MAX_MODELS + 1:
+                    return {"id": None, "status": "refused", "predictions": [], "params": q,
+                            "error": f"trop de configurations IA affichées en même temps ({AI_MAX_MODELS} au maximum) : "
+                                     "retirez des indicateurs IA ou réutilisez les mêmes réglages"}
             if row is None:
                 if not await con.fetchval("SELECT EXISTS (SELECT 1 FROM candles WHERE symbol=$1 AND tf=$2)", symbol, tf):
                     raise HTTPException(404, f"aucune bougie pour {symbol} en {tf} s")

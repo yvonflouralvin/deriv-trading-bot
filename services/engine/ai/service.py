@@ -29,7 +29,7 @@ from . import nets, scan
 
 log = logging.getLogger("ai")
 
-MAX_ACTIVE = int(os.getenv("AI_MAX_MODELS", "20"))
+MAX_ACTIVE = int(os.getenv("AI_MAX_MODELS", "30"))   # même valeur que l'API
 SCAN_WORKERS = int(os.getenv("AI_SCAN_WORKERS", "3"))   # processus pour les explorations de réglages
 SCAN_EVAL = 5000                                        # bougies évaluées par une exploration
 BACKFILL = 2000          # bougies passées couvertes à la création d'une configuration
@@ -172,6 +172,9 @@ class AiService:
             for r in paused:
                 self.states.pop(r["id"], None)
                 log.info("IA : configuration %s mise en pause (non consultée depuis %d jours)", r["id"], IDLE_DAYS)
+            paused = await con.fetch("SELECT id FROM ai_models WHERE NOT enabled")
+            for r in paused:                                   # pause décidée par l'API : on libère la mémoire
+                self.states.pop(r["id"], None)
             rows = await con.fetch("""SELECT id, symbol, tf, params, version, status, last_trained FROM ai_models
                                      WHERE enabled ORDER BY last_requested DESC LIMIT $1""", MAX_ACTIVE)
         for r in rows:
