@@ -82,7 +82,8 @@ const plain = (x: AiBar): AiBar => ({ time: x.time, open: x.open, high: x.high, 
 // Les réglages qui changent l'apprentissage sont envoyés à l'API, qui crée la configuration si besoin ;
 // le moteur enregistre une probabilité par bougie clôturée. On ne redemande que ce qui manque.
 // task = 1 : fourchette de prix ; mtf = 1 : entrées multi-UT (indicateurs « IA multi-UT » et « IA fourchette »)
-const SERVER_KEYS = ['model', 'h', 'n', 'balance', 'extra', 'ens', 'epochs', 'retrain', 'mem', 'task', 'mtf'] as const
+// task = 2 : objectif avant stop (signal « IA : retournement », objectif `pips`)
+const SERVER_KEYS = ['model', 'h', 'n', 'balance', 'extra', 'ens', 'epochs', 'retrain', 'mem', 'task', 'mtf', 'pips'] as const
 const STATUS_TEXT: Record<string, string> = {
   pending: 'en attente du moteur…', training: 'apprentissage sur le serveur…',
 }

@@ -11,6 +11,9 @@ Réseaux (paramètre model) : 0 logistique, 1 dense 16, 2 dense 32-16, 3 dense 6
 Options (shared/ai_params.py) :
 - mtf = 1 : entrées en plus tirées des unités de temps supérieures (dernière bougie supérieure CLÔTURÉE à la clôture
   de la bougie i, voir higher_features) ;
+- task = 2 : « objectif avant stop » : probabilité que le prix touche clôture + X avant clôture − X (X = `pips` × taille
+  du pip, fourni par le moteur dans q["barrier"]) dans les h bougies suivantes ; exemple connu seulement à la bougie
+  où l'un des deux niveaux est touché (les deux dans la même bougie, ou aucun dans le délai : exemple écarté) ;
 - task = 1 : « fourchette de prix » : le réseau prédit les quantiles 10 / 25 / 50 / 75 / 90 % du mouvement
   (clôture dans h bougies − clôture actuelle, en ATR), appris avec la perte « pinball » ; la probabilité de hausse
   en est déduite (fonction de répartition interpolée en 0).
@@ -23,7 +26,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ai_params import CNN, MODEL_NAMES, QUANTILES, higher_tfs, normalize  # noqa: F401  (réglages communs avec l'API)
+from ai_params import CNN, MODEL_NAMES, QUANTILES, higher_tfs, normalize, pip_size  # noqa: F401  (réglages communs avec l'API)
 
 DENSE = [[], [16], [32, 16], [64, 32, 16]]
 LSTM, F_CNN, H_LSTM, HEAD, SEQ = 5, 8, 8, 16, 6
@@ -367,16 +370,20 @@ class State:
     kt: int
 
 
-def fit(F, y, ok, q: dict, k: int, kt: int, prev: State | None) -> State:
-    """Apprend à la bougie k sur les exemples dont le résultat est connu (j + h ≤ k), les `mem` plus récents."""
+def fit(F, y, ok, q: dict, k: int, kt: int, prev: State | None, known: np.ndarray | None = None) -> State:
+    """Apprend à la bougie k sur les exemples dont le résultat est connu à k (known[j] ≤ k ; par défaut j + h ≤ k),
+    les `mem` plus récents."""
     h = q["h"]
-    js = np.flatnonzero(ok[:max(0, k - h + 1)])[-q["mem"]:]
+    if known is None:
+        js = np.flatnonzero(ok[:max(0, k - h + 1)])[-q["mem"]:]
+    else:
+        js = np.flatnonzero(ok & (known <= k))[-q["mem"]:]
     Fk, yk = F[js], y[js]
     out = []
     for s in range(q["ens"]):
         seed = 1 + s * 7919 + k
         if prev is None:
-            net = new_net(q["model"], q["n"], Fk, np.random.default_rng(seed), len(QUANTILES) if q.get("task") else 1)
+            net = new_net(q["model"], q["n"], Fk, np.random.default_rng(seed), len(QUANTILES) if q.get("task") == 1 else 1)
             ep = q["epochs"]
         else:
             net = clone(prev.nets[s])
@@ -404,6 +411,31 @@ def labels(c: np.ndarray, X: np.ndarray, h: int, atr: np.ndarray | None = None):
     return y, ok
 
 
+def barrier_labels(h, l, c, X: np.ndarray, H: int, barrier: float):
+    """Objectif avant stop : y = 1 si le plus haut atteint c[i] + barrier avant que le plus bas atteigne c[i] − barrier
+    (bougies i+1 … i+H), 0 dans le cas inverse ; `known` = bougie où c'est tranché. Écarté si les deux niveaux sont
+    touchés dans la même bougie (ordre inconnu) ou si aucun ne l'est dans le délai."""
+    n = len(c)
+    y = np.zeros(n, dtype=np.int64); ok = np.zeros(n, dtype=bool); known = np.full(n, n + H + 1)
+    have = ~np.isnan(X).any(1)
+    for i in range(n - 1):
+        if not have[i]:
+            continue
+        hh, ll = h[i + 1:i + 1 + H], l[i + 1:i + 1 + H]
+        up = hh >= c[i] + barrier; dn = ll <= c[i] - barrier
+        ju = int(np.argmax(up)) if up.any() else None
+        jd = int(np.argmax(dn)) if dn.any() else None
+        if ju is None and jd is None:
+            continue
+        if ju is not None and jd is not None and ju == jd:
+            continue
+        first_up = jd is None or (ju is not None and ju < jd)
+        y[i] = 1 if first_up else 0
+        known[i] = i + 1 + (ju if first_up else jd)
+        ok[i] = True
+    return y, ok, known
+
+
 def run(t, o, h, l, c, q: dict, start: int, state: State | None = None, min_train: int = 300,
         tf: int = 0, higher: list | None = None):
     """Prédictions pour les bougies d'indice ≥ start (None avant). Réapprend toutes les `retrain` bougies.
@@ -414,9 +446,14 @@ def run(t, o, h, l, c, q: dict, start: int, state: State | None = None, min_trai
     if q.get("mtf") and mtf is None:
         mtf = np.full((len(c), 0), np.nan)
     X = features(t, o, h, l, c, q["n"], q["extra"] == 1, mtf)
-    quant = bool(q.get("task"))
-    atr = _wilder(o, h, l, c)[0] if quant else None
-    y, ok = labels(c, X, q["h"], atr)
+    quant = q.get("task") == 1
+    known = None
+    if q.get("task") == 2:
+        y, ok, known = barrier_labels(h, l, c, X, q["h"], float(q["barrier"]))
+        atr = None
+    else:
+        atr = _wilder(o, h, l, c)[0] if quant else None
+        y, ok = labels(c, X, q["h"], atr)
     n = len(c)
     prob: list[float | None] = [None] * n
     have = ~np.isnan(X).any(1)
@@ -426,9 +463,10 @@ def run(t, o, h, l, c, q: dict, start: int, state: State | None = None, min_trai
         if not have[i]:
             continue
         if st is None or i - k >= q["retrain"]:
-            if ok[:max(0, i - q["h"] + 1)].sum() < min_train:
+            n_known = ok[:max(0, i - q["h"] + 1)].sum() if known is None else (ok & (known <= i)).sum()
+            if n_known < min_train:
                 continue
-            st = fit(X, y, ok, q, i, int(t[i]), st)
+            st = fit(X, y, ok, q, i, int(t[i]), st, known)
             k = i
         out = predict(st.nets, X[i:i + 1])[0]
         if quant:

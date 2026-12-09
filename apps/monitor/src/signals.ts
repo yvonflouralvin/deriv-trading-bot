@@ -4,7 +4,7 @@
 // l'historique chargé. Ce bilan est indicatif : il ne remplace pas une évaluation sur un long historique.
 
 import type { Candle } from './api'
-import { aiModelName, aiParamDefs, aiParamsOf, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
+import { aiModelName, aiParamDefs, aiParamsOf, aiServerParamDefs, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
 import { aiResult } from './aiClient'
 import { detectFigures, figureParams } from './figures'
 
@@ -194,6 +194,53 @@ SIGNAL_TOOLS.push({
   detect: (b, p) => aiSignals(b, p),
 })
 
+
+// ---- IA : retournement (objectif avant stop) -----------------------------------------------------------------
+// Le moteur apprend directement : « le prix gagnera-t-il `pips` pips avant d'en perdre autant, dans les h bougies ? »
+// (task = 2). Probabilité de hausse p (+pips avant −pips) ; de baisse 1 − p (−pips avant +pips).
+function aiReversal(b: Candle[], p: Record<string, number>, pip: number): RawSignal[] {
+  const base = aiParamsOf(p)
+  const q = { ...base, source: 0, task: 2, pips: p.pips }
+  const r = aiResult(b, q), out: RawSignal[] = []
+  if (!r) return out
+  const hi = p.seuil / 100, lo = 1 - hi
+  let prev: number | null = null
+  for (let i = 0; i < b.length && i < r.prob.length; i++) {
+    const v = r.prob[i]
+    if (v == null) { prev = null; continue }
+    const back = i >= p.rb ? b[i].close - b[i - p.rb].close : null
+    const mv = back == null ? '' : ` · avant : ${back > 0 ? '+' : '−'}${fr(Math.abs(back) / pip, 1)} pips sur ${p.rb} bougies`
+    // à l'ENTRÉE dans la zone ; « retournements seulement » : contre le mouvement des rb dernières bougies
+    if (v >= hi && (prev == null || prev < hi) && (!p.rev || (back != null && back < 0)))
+      out.push({ i, side: 'up', label: 'Retournement ↑', detail: `IA ${aiModelName(q)} : ${fr(100 * v, 1)} % de chances de +${p.pips} pips avant −${p.pips} (≤ ${p.h} bougies)${mv}` })
+    else if (v <= lo && (prev == null || prev > lo) && (!p.rev || (back != null && back > 0)))
+      out.push({ i, side: 'down', label: 'Retournement ↓', detail: `IA ${aiModelName(q)} : ${fr(100 * (1 - v), 1)} % de chances de −${p.pips} pips avant +${p.pips} (≤ ${p.h} bougies)${mv}` })
+    prev = v
+  }
+  return out
+}
+SIGNAL_TOOLS.push({
+  id: 'ia-rev', name: 'IA : retournement (objectif avant stop)', short: 'IA retournement',
+  description: 'Le réseau de neurones (au choix : logistique, dense, CNN, LSTM) estime, à chaque bougie clôturée, la probabilité '
+    + 'que le prix GAGNE le nombre de pips choisi avant d’en perdre autant, dans le délai choisi. Flèche quand cette probabilité '
+    + 'passe au-dessus du seuil d’affichage (achat) ou quand celle de la baisse le dépasse (vente). Option « retournements seulement » : '
+    + 'uniquement contre le mouvement des dernières bougies (achat après une baisse, vente après une hausse). Appris par le moteur '
+    + 'sans voir le futur ; mettre l’objectif et le stop du bilan égaux au mouvement visé pour mesurer exactement ce qu’annonce l’outil.',
+  params: [
+    { key: 'pips', label: 'Mouvement visé (pips gagnés au minimum)', default: 15, min: 1, max: 1000, step: 1 },
+    { key: 'h', label: 'Délai maximum pour l’atteindre (bougies)', default: 48, min: 2, max: 100, step: 1 },
+    { key: 'seuil', label: 'Seuil d’affichage (%)', default: 60, min: 50, max: 95, step: 1 },
+    { key: 'rev', label: 'Retournements seulement (1 = oui)', default: 1, min: 0, max: 1, step: 1 },
+    { key: 'rb', label: 'Mouvement précédent mesuré sur N bougies', default: 12, min: 2, max: 200, step: 1 },
+    ...aiServerParamDefs().filter((x) => !['h', 'seuil'].includes(x.key)),
+    ...exitParams(15, 15),
+  ],
+  color: { up: '#00e676', down: '#ff1744' },
+  note: 'Outil nouveau (déc. 2026) : regardez le bilan des trades sur votre graphique (objectif = stop = mouvement visé ; '
+    + 'au-dessus de 50 % de gagnants avant frais, 63 % après la commission Deriv).',
+  detect: (b, p, pip) => aiReversal(b, p, pip),
+})
+
 export const signalToolDef = (id: string) => SIGNAL_TOOLS.find((d) => d.id === id)
 
 export function newSignalTool(id: string): SignalInstance {
@@ -212,6 +259,7 @@ export function signalToolLabel(s: SignalInstance): string {
     return `${d.short} (${on.length ? on.join(', ') : 'aucun motif'})`
   }
   if (d.id === 'ia') return `${d.short} (${aiModelName(q)} · ↑ ${q.h} bougies · seuil ${q.seuil} %)`
+  if (d.id === 'ia-rev') return `${d.short} (${aiModelName(q)} · +${q.pips} pips en ≤ ${q.h} bougies · seuil ${q.seuil} %${q.rev ? ' · retournements' : ''})`
   if (d.id === 'figures') {
     const on = [q.double && 'doubles', q.triangle && 'triangles'].filter(Boolean)
     return `${d.short} (${on.length ? on.join(', ') : 'aucune'} · pivots ${q.pivot})`
