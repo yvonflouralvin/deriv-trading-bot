@@ -203,19 +203,26 @@ function aiReversal(b: Candle[], p: Record<string, number>, pip: number): RawSig
   const q = { ...base, source: 0, task: 2, pips: p.pips }
   const r = aiResult(b, q), out: RawSignal[] = []
   if (!r) return out
-  const hi = p.seuil / 100, lo = 1 - hi
-  let prev: number | null = null
+  // seuil libre (1 à 99 %) : achat si P(+pips d'abord) ≥ seuil, vente si P(−pips d'abord) ≥ seuil ; sous 50 %, les
+  // deux peuvent être vrais en même temps : on garde alors le côté le plus probable
+  const s = p.seuil / 100
+  let prev: 'up' | 'down' | null = null
   for (let i = 0; i < b.length && i < r.prob.length; i++) {
     const v = r.prob[i]
     if (v == null) { prev = null; continue }
+    const upOk = v >= s, dnOk = 1 - v >= s
+    const side: 'up' | 'down' | null = upOk && dnOk ? (v >= 0.5 ? 'up' : 'down') : upOk ? 'up' : dnOk ? 'down' : null
     const back = i >= p.rb ? b[i].close - b[i - p.rb].close : null
     const mv = back == null ? '' : ` · avant : ${back > 0 ? '+' : '−'}${fr(Math.abs(back) / pip, 1)} pips sur ${p.rb} bougies`
-    // à l'ENTRÉE dans la zone ; « retournements seulement » : contre le mouvement des rb dernières bougies
-    if (v >= hi && (prev == null || prev < hi) && (!p.rev || (back != null && back < 0)))
-      out.push({ i, side: 'up', label: 'Retournement ↑', detail: `IA ${aiModelName(q)} : ${fr(100 * v, 1)} % de chances de +${p.pips} pips avant −${p.pips} (≤ ${p.h} bougies)${mv}` })
-    else if (v <= lo && (prev == null || prev > lo) && (!p.rev || (back != null && back > 0)))
-      out.push({ i, side: 'down', label: 'Retournement ↓', detail: `IA ${aiModelName(q)} : ${fr(100 * (1 - v), 1)} % de chances de −${p.pips} pips avant +${p.pips} (≤ ${p.h} bougies)${mv}` })
-    prev = v
+    // à l'ENTRÉE dans la zone (ou quand le côté le plus probable change) ; « retournements seulement » : contre le
+    // mouvement des rb dernières bougies
+    if (side && side !== prev) {
+      if (side === 'up' && (!p.rev || (back != null && back < 0)))
+        out.push({ i, side: 'up', label: 'Retournement ↑', detail: `IA ${aiModelName(q)} : ${fr(100 * v, 1)} % de chances de +${p.pips} pips avant −${p.pips} (≤ ${p.h} bougies)${mv}` })
+      else if (side === 'down' && (!p.rev || (back != null && back > 0)))
+        out.push({ i, side: 'down', label: 'Retournement ↓', detail: `IA ${aiModelName(q)} : ${fr(100 * (1 - v), 1)} % de chances de −${p.pips} pips avant +${p.pips} (≤ ${p.h} bougies)${mv}` })
+    }
+    prev = side
   }
   return out
 }
@@ -229,7 +236,7 @@ SIGNAL_TOOLS.push({
   params: [
     { key: 'pips', label: 'Mouvement visé (pips gagnés au minimum)', default: 15, min: 1, max: 1000, step: 1 },
     { key: 'h', label: 'Délai maximum pour l’atteindre (bougies)', default: 48, min: 2, max: 100, step: 1 },
-    { key: 'seuil', label: 'Seuil d’affichage (%)', default: 60, min: 50, max: 95, step: 1 },
+    { key: 'seuil', label: 'Seuil d’affichage (%) : probabilité minimum pour dessiner (sous 50 %, le côté le plus probable)', default: 60, min: 1, max: 99, step: 1 },
     { key: 'rev', label: 'Retournements seulement (1 = oui)', default: 1, min: 0, max: 1, step: 1 },
     { key: 'rb', label: 'Mouvement précédent mesuré sur N bougies', default: 12, min: 2, max: 200, step: 1 },
     ...aiServerParamDefs().filter((x) => !['h', 'seuil'].includes(x.key)),
