@@ -8,6 +8,7 @@ import { MEASURE_KINDS, tradeCalc, usd, type FeeModel } from './instruments'
 import { DEFAULT_ZONES, type Zone, type ZoneSettings } from './zones'
 import type { SignalInstance, SignalResult } from './signals'
 import NumberField from './NumberField'
+import Backtest from './Backtest'
 import Toolbox, { type ToolboxTab } from './Toolbox'
 import Sidebar from './Sidebar'
 import StrategiesPanel from './Strategies'
@@ -219,6 +220,7 @@ export default function App() {
 
   if (ready === 'loading') return <div className="center muted">Connexion…</div>
   if (ready === 'login') return <Login onDone={start} />
+  if (view === 'backtest') return <Backtest symbol={prefs.symbol} tf={prefs.tf} timeframes={timeframes} chartTools={mine.signalTools} onError={onError} />
 
   const tfLabel = timeframes.find((t) => t.tf === prefs.tf)?.label ?? `${prefs.tf}s`
   const barProps = {
@@ -307,6 +309,8 @@ export default function App() {
           ) : (
             <button onClick={together} title="Remettre la boîte à outils dans cet onglet">Rassembler ici</button>
           )}
+          <button onClick={() => window.open(viewUrl('backtest'), 'monitor-backtest')}
+                  title="Rejouer une stratégie (outil de signaux) sur une période passée, à la vitesse choisie">🧪 Backtest</button>
           {overlay && (
             <span className="flag">
               {overlay.label} · {overlay.trades.length} trades
