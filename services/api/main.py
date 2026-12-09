@@ -15,6 +15,8 @@ REST (préfixe /api) :
   PUT    /drawings/{symbol}
   GET    /ai/predictions?symbol&tf&<réglages>&start&end   IA calculée par le moteur (crée la configuration)
   GET    /ai/models                   configurations IA du moteur
+  POST   /ai/scans                    {symbol, tf, params} : explorer les réglages (horizon × bougies en entrée)
+  GET    /ai/scans?symbol&tf          explorations récentes ; GET /ai/scans/{id} : résultat
 
 WebSocket /api/ws : le client envoie {"action":"subscribe","symbol":"R_100","tf":60}
 et reçoit {"type":"candle",...} et {"type":"tick",...} en direct.
@@ -304,9 +306,11 @@ async def ai_predictions(request: Request, symbol: str, tf: int, start: int | No
     elle est créée (le moteur la calcule dans la foulée : statut « pending » puis « training » puis « ready »)."""
     q = ai_params.normalize(dict(request.query_params))
     key = f"{symbol}|{tf}|{json.dumps(q, sort_keys=True)}"
-    async with pool.acquire() as con:
+    async with pool.acquire() as con, con.transaction():
         row = await con.fetchrow("SELECT id, symbol, tf, params, enabled, status, error, last_requested, last_trained FROM ai_models WHERE key=$1", key)
         if row is None or not row["enabled"]:
+            # verrou : deux demandes simultanées ne peuvent pas dépasser ensemble la limite de configurations
+            await con.execute("SELECT pg_advisory_xact_lock(424243)")
             active = await con.fetchval("SELECT count(*) FROM ai_models WHERE enabled")
             if active >= AI_MAX_MODELS:
                 return {"id": None, "status": "refused", "predictions": [], "params": q,
@@ -334,6 +338,61 @@ async def ai_predictions(request: Request, symbol: str, tf: int, start: int | No
     out["predictions"] = [[p["t"], round(p["prob"], 5)] + ([[float(x) for x in p["q"]]] if p["q"] else [])
                           for p in reversed(preds)]
     return out
+
+
+class AiScanIn(BaseModel):
+    symbol: str
+    tf: int
+    params: dict = Field(default_factory=dict)
+
+
+def _ai_scan(r) -> dict:
+    res = r["result"]
+    return {"id": r["id"], "symbol": r["symbol"], "tf": r["tf"],
+            "params": r["params"] if isinstance(r["params"], dict) else json.loads(r["params"]),
+            "status": r["status"], "progress": r["progress"], "error": r["error"],
+            "created_at": r["created_at"].timestamp(),
+            "finished_at": r["finished_at"].timestamp() if r["finished_at"] else None,
+            "result": (res if isinstance(res, dict) else json.loads(res)) if res else None}
+
+
+@app.post("/api/ai/scans", dependencies=[Depends(auth)])
+async def ai_scan_create(body: AiScanIn):
+    """Demande au moteur d'explorer les réglages h × n pour cette paire / UT (les autres réglages restent ceux donnés).
+    Une exploration identique en cours, ou terminée depuis moins de 24 h, est renvoyée au lieu d'en relancer une."""
+    q = ai_params.normalize(body.params)
+    q.pop("h", None); q.pop("n", None)
+    key = f"{body.symbol}|{body.tf}|{json.dumps(q, sort_keys=True)}"
+    async with pool.acquire() as con, con.transaction():
+        await con.execute("SELECT pg_advisory_xact_lock(424244)")
+        row = await con.fetchrow("""SELECT * FROM ai_scans WHERE key=$1 AND (status IN ('pending', 'running')
+                                    OR (status='done' AND finished_at > now() - interval '24 hours'))
+                                    ORDER BY id DESC LIMIT 1""", key)
+        if row is None:
+            if await con.fetchval("SELECT count(*) FROM ai_scans WHERE status IN ('pending', 'running')") >= 5:
+                raise HTTPException(429, "déjà 5 explorations en attente sur le serveur : réessayez plus tard")
+            if not await con.fetchval("SELECT EXISTS (SELECT 1 FROM candles WHERE symbol=$1 AND tf=$2)", body.symbol, body.tf):
+                raise HTTPException(404, f"aucune bougie pour {body.symbol} en {body.tf} s")
+            row = await con.fetchrow("INSERT INTO ai_scans(symbol, tf, params, key) VALUES($1, $2, $3, $4) RETURNING *",
+                                     body.symbol, body.tf, json.dumps(q), key)
+    return _ai_scan(row)
+
+
+@app.get("/api/ai/scans", dependencies=[Depends(auth)])
+async def ai_scan_list(symbol: str | None = None, tf: int | None = None):
+    async with pool.acquire() as con:
+        rows = await con.fetch("""SELECT * FROM ai_scans WHERE ($1::text IS NULL OR symbol=$1) AND ($2::int IS NULL OR tf=$2)
+                                  ORDER BY id DESC LIMIT 50""", symbol, tf)
+    return [_ai_scan(r) for r in rows]
+
+
+@app.get("/api/ai/scans/{sid}", dependencies=[Depends(auth)])
+async def ai_scan_get(sid: int):
+    async with pool.acquire() as con:
+        row = await con.fetchrow("SELECT * FROM ai_scans WHERE id=$1", sid)
+    if row is None:
+        raise HTTPException(404, "exploration inconnue")
+    return _ai_scan(row)
 
 
 @app.get("/api/ai/models", dependencies=[Depends(auth)])

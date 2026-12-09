@@ -9,7 +9,11 @@ import type { NewsPrefs } from './api'
 import NumberField from './NumberField'
 import type { ChartHandle } from './Chart'
 import { drawingTfs } from './drawingVis'
-import { INDICATORS, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
+import { INDICATORS, aiParamsOf, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
+import AiExplorer from './AiExplorer'
+
+// indicateurs IA : réglages fixes ajoutés au calcul serveur
+const AI_FIXED: Record<string, Record<string, number>> = { ia: {}, ia_mtf: { mtf: 1 }, ia_range: { task: 1 }, ia_range_mtf: { task: 1, mtf: 1 } }
 import { DERIV_FEES, MEASURE_KINDS, lotSize, pipSize, tradeCalc, usd, usdFactor, type FeeModel } from './instruments'
 import type { Zone, ZoneSettings } from './zones'
 import { SIGNAL_TOOLS, newSignalTool, signalToolDef, signalToolLabel, type SignalInstance, type SignalResult } from './signals'
@@ -223,6 +227,11 @@ function IndicatorsTab(p: Props) {
               ))}
             </div>
             <TfPicker value={i.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(i.uid, { tfs: v ?? undefined })} />
+            {AI_FIXED[i.id] && (() => {
+              const q = { ...aiParamsOf(i.params), ...AI_FIXED[i.id] }
+              return <AiExplorer symbol={p.symbol} tf={p.tf} params={q} h={q.h} n={q.n}
+                                 onApply={(h, n) => upd(i.uid, { params: { ...i.params, h, n } })} />
+            })()}
             </div>
             )}
           </div>

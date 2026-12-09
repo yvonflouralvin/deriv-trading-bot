@@ -276,6 +276,20 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** Une case de l'exploration des réglages IA (h × n) : scores sur les 70 % anciens (sel) et les 30 % récents (val). */
+export interface AiScanCell {
+  h: number; n: number; kind: 'direction' | 'range'
+  sel: number | null; val: number | null; val_ci: number | null; val_n: number; sel_n: number
+  ref?: string; ref_sel?: number | null; ref_val?: number | null; ref_val_ci?: number | null   // direction : justesse (0..1)
+  cov_sel?: number | null; cov_val?: number | null; ref_cov_val?: number | null               // fourchette : gain en %
+}
+export interface AiScan {
+  id: number; symbol: string; tf: number; params: Record<string, number>
+  status: 'pending' | 'running' | 'done' | 'error'; progress: number; error: string | null
+  created_at: number; finished_at: number | null
+  result: { grid_h: number[]; grid_n: number[]; eval: number; split: number; from: number; to: number; cells: AiScanCell[]; error?: string } | null
+}
+
 /** IA calculée par le moteur (GET /ai/predictions) */
 export interface AiServer {
   id: number | null
@@ -329,6 +343,10 @@ export const api = {
     ),
   aiPredictions: (q: Record<string, string | number>) =>
     call<AiServer>(`/ai/predictions?${new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]))}`),
+  aiScanCreate: (symbol: string, tf: number, params: Record<string, number>) =>
+    call<AiScan>('/ai/scans', { method: 'POST', body: JSON.stringify({ symbol, tf, params }) }),
+  aiScans: (symbol: string, tf: number) => call<AiScan[]>(`/ai/scans?symbol=${encodeURIComponent(symbol)}&tf=${tf}`),
+  aiScan: (id: number) => call<AiScan>(`/ai/scans/${id}`),
   drawings: (symbol: string) => call<unknown[]>(`/drawings/${encodeURIComponent(symbol)}`),
   saveDrawings: (symbol: string, json: string) =>
     call(`/drawings/${encodeURIComponent(symbol)}`, { method: 'PUT', body: json }),
