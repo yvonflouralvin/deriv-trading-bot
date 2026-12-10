@@ -94,6 +94,9 @@ function derive(cfg: BtPrefs) {
   const qRun: Record<string, number> = { ...q }
   if (cfg.tpPts > 0) { qRun.tp = (cfg.tpPts * pt) / pip; qRun.figTp = 0 }
   if (cfg.slPts > 0) { qRun.sl = (cfg.slPts * pt) / pip; qRun.figSl = 0 }
+  const comm0 = cfg.commPct > 0 ? cfg.commPct : autoComm(cfg.symbol)
+  // outils qui gèrent leur compte (hedging) : solde, lot et commission du backtest
+  if (d.params.some((x) => x.key === 'solde')) { qRun.solde = cfg.balance; qRun.lot = cfg.lot; qRun.comm = comm0 }
   const comm = cfg.commPct > 0 ? cfg.commPct : autoComm(cfg.symbol)
   const key = JSON.stringify([cfg.symbol, cfg.tf, d.id, qRun, cfg.from, cfg.to, cfg.balance, cfg.lot, comm, cfg.suppressors ?? []])
   return { d, q, qRun, pt, pip, comm, key }
@@ -104,7 +107,7 @@ function summarize(r: Run, cur: number, nX: number) {
   const pt = pointSize(r.symbol), toPts = r.pip / pt
   const closed = r.exits.slice(0, Math.max(0, nX)), money = r.money.slice(0, Math.max(0, nX)), costs = r.costPts.slice(0, Math.max(0, nX))
   const wins = closed.filter((x) => x.exit!.pips > 0).length
-  const gross = closed.reduce((a, x) => a + x.exit!.pips * toPts, 0)
+  const gross = closed.reduce((a, x) => a + x.exit!.pips * toPts * (x.lot ?? 1), 0)
   const net = gross - costs.reduce((a, b) => a + b, 0)
   let peak = r.balance, dd = 0, bal = r.balance
   for (const v of money) { bal += v; peak = Math.max(peak, bal); dd = Math.min(dd, bal - peak) }
@@ -124,7 +127,7 @@ function blockedSummary(r: Run, T: number) {
   for (const [k, x] of r.bExits.entries()) {
     if (x.exit!.time > T) break
     n++; if (x.exit!.pips > 0) wins++
-    grossPts += x.exit!.pips * toPts; money += r.bMoney[k]
+    grossPts += x.exit!.pips * toPts * (x.lot ?? 1); money += r.bMoney[k]
   }
   const signals = r.events.filter((x) => x.blocked && x.time <= T).length
   return { signals, trades: n, wins, winRate: n ? wins / n : 0, grossPts, money }
@@ -305,10 +308,10 @@ export default function Backtest(p: Props) {
     const pt = pointSize(r.symbol)
     let bal = r.balance
     for (const [k, x] of r.exits.entries()) {
-      const c = tradeCalc(r.symbol, x.price, x.exit!.price, r.lot, { ...DERIV_FEES, commission_value: r.comm })
+      const c = tradeCalc(r.symbol, x.price, x.exit!.price, r.lot * (x.lot ?? 1), { ...DERIV_FEES, commission_value: r.comm })
       const m = x.side === 'up' ? c.netBuy : c.netSell
       r.money.push(m); bal += m
-      r.costPts.push(c.commission / Math.max(1e-12, (c.pipValue * pt) / r.pip))
+      r.costPts.push(c.commission / Math.max(1e-12, (c.pipValue * pt) / r.pip / (x.lot ?? 1)))   // en points × lot de base
       if (bal <= 0) {
         r.ruin = x.exit!.time
         r.exits = r.exits.slice(0, k + 1)
@@ -318,7 +321,7 @@ export default function Backtest(p: Props) {
       }
     }
     r.bMoney = r.bExits.map((x) => {
-      const c = tradeCalc(r.symbol, x.price, x.exit!.price, r.lot, { ...DERIV_FEES, commission_value: r.comm })
+      const c = tradeCalc(r.symbol, x.price, x.exit!.price, r.lot * (x.lot ?? 1), { ...DERIV_FEES, commission_value: r.comm })
       return x.side === 'up' ? c.netBuy : c.netSell
     })
     r.nE = r.nX = -1
@@ -410,10 +413,10 @@ export default function Backtest(p: Props) {
   const costs = snap ? snap.r.costPts.slice(0, Math.max(0, snap.nX)) : []
   const cost = costs.length ? costs.reduce((a, b) => a + b, 0) / costs.length : 0
   const wins = closed.filter((x) => x.exit!.pips > 0).length
-  const gross = closed.reduce((s, x) => s + x.exit!.pips * toPts, 0)
+  const gross = closed.reduce((s, x) => s + x.exit!.pips * toPts * (x.lot ?? 1), 0)
   const net = gross - costs.reduce((a, b) => a + b, 0)
   let peak = 0, dd = 0, cum = 0
-  for (const [k, x] of closed.entries()) { cum += x.exit!.pips * toPts - costs[k]; peak = Math.max(peak, cum); dd = Math.min(dd, cum - peak) }
+  for (const [k, x] of closed.entries()) { cum += x.exit!.pips * toPts * (x.lot ?? 1) - costs[k]; peak = Math.max(peak, cum); dd = Math.min(dd, cum - peak) }
   const wr = closed.length ? wins / closed.length : 0
   const margin = closed.length ? 1.96 * Math.sqrt((wr * (1 - wr)) / closed.length) : 0
   const money = snap ? snap.r.money.slice(0, Math.max(0, snap.nX)) : []
@@ -422,14 +425,14 @@ export default function Backtest(p: Props) {
   let mPeak = bal0, mDd = 0, mCum = bal0
   for (const v of money) { mCum += v; mPeak = Math.max(mPeak, mCum); mDd = Math.min(mDd, mCum - mPeak) }
   const ip = r?.inst.params ?? qRun
-  const be = ip.tp > 0 && ip.sl > 0 && !ip.figTp && !ip.figSl ? { gross: ip.sl / (ip.tp + ip.sl), net: (ip.sl * toPts + cost) / ((ip.tp + ip.sl) * toPts) } : null
+  const be = !d.simulate && ip.tp > 0 && ip.sl > 0 && !ip.figTp && !ip.figSl ? { gross: ip.sl / (ip.tp + ip.sl), net: (ip.sl * toPts + cost) / ((ip.tp + ip.sl) * toPts) } : null
   const T = r ? r.bars[cur].time : 0
   const openList = r ? shown.filter((x) => !x.exit || x.exit.time > T).filter((x) => x.tp != null || x.sl != null) : []
   const openNow = openList.length
   const blk = r ? blockedSummary(r, T) : null
   const blkList = r ? r.bExits.filter((x) => x.exit!.time <= T) : []
   // résultat latent des trades en cours, au prix de clôture de la bougie affichée
-  const latent = r ? openList.reduce((s, x) => { const c = tradeCalc(r.symbol, x.price, r.bars[cur].close, r.lot, { ...DERIV_FEES, commission_value: r.comm }); return s + (x.side === 'up' ? c.netBuy : c.netSell) }, 0) : 0
+  const latent = r ? openList.reduce((s, x) => { const c = tradeCalc(r.symbol, x.price, r.bars[cur].close, r.lot * (x.lot ?? 1), { ...DERIV_FEES, commission_value: r.comm }); return s + (x.side === 'up' ? c.netBuy : c.netSell) }, 0) : 0
   const marginNeed = tradeCalc(bt.symbol, r ? r.bars[cur].close : 1, r ? r.bars[cur].close : 1, bt.lot).margin
   const progress = r ? (cur - r.start) / Math.max(1, r.bars.length - 1 - r.start) : 0
   const stale = r != null && r.key !== settingsKey
@@ -493,7 +496,7 @@ export default function Backtest(p: Props) {
           <details>
             <summary className="small">Réglages ({d.params.length})</summary>
             <div className="tb-params">
-              {d.params.map((pr) => (
+              {d.params.filter((pr) => !['solde', 'lot', 'comm'].includes(pr.key)).map((pr) => (
                 <label key={pr.key} className={pr.options ? 'wide' : undefined}>
                   <span>{pr.label}</span>
                   {pr.options
@@ -558,12 +561,12 @@ export default function Backtest(p: Props) {
                   <table className="tb-table trades">
                     <thead><tr><th>Signal</th><th>Sens · raison</th><th>Aurait fait</th></tr></thead>
                     <tbody>
-                      {blkList.slice(-30).reverse().map((x) => (
-                        <tr key={`b-${x.time}-${x.side}`} title={`${x.blocked}\n${x.detail}`} className="clickable"
+                      {blkList.slice(-30).reverse().map((x, k) => (
+                        <tr key={`b-${x.time}-${x.side}-${k}`} title={`${x.blocked}\n${x.detail}`} className="clickable"
                             onClick={() => p.chart.current?.showRange?.(x.time - 60 * r.tf, x.exit!.time + 30 * r.tf)}>
                           <td>{fmtDate(x.time)}</td>
                           <td className="muted bt-why">{x.side === 'up' ? '▲ achat' : '▼ vente'}<div>{(x.blocked ?? '').replace(/^pas d.(achat|e vente) : /, '')}</div></td>
-                          <td className={x.exit!.pips > 0 ? 'up' : 'down'}>{x.exit!.kind === 'tp' ? 'objectif' : 'stop'} {sgn(x.exit!.pips * toPts, 0)}</td>
+                          <td className={x.exit!.pips > 0 ? 'up' : 'down'}>{x.exit!.kind === 'tp' ? 'objectif' : x.exit!.kind === 'close' ? 'fermeture' : 'stop'} {sgn(x.exit!.pips * toPts, 0)}{x.lot && x.lot !== 1 ? ` ×${x.lot}` : ''}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -579,13 +582,13 @@ export default function Backtest(p: Props) {
               <table className="tb-table trades">
                 <thead><tr><th>Entrée</th><th>Sens</th><th>Prix</th><th>Sortie</th></tr></thead>
                 <tbody>
-                  {closed.slice(-40).reverse().map((x) => (
-                    <tr key={`${x.time}-${x.side}`} title={x.detail} className="clickable"
+                  {closed.slice(-40).reverse().map((x, k) => (
+                    <tr key={`${x.time}-${x.side}-${k}`} title={x.detail} className="clickable"
                         onClick={() => p.chart.current?.showRange?.(x.time - 60 * r.tf, x.exit!.time + 30 * r.tf)}>
                       <td>{fmtDate(x.time)}</td>
                       <td className={x.side === 'up' ? 'up' : 'down'}>{x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted"> · {x.label}</span> : null}</td>
                       <td>{fmtPx(x.price)}</td>
-                      <td className={x.exit!.pips > 0 ? 'up' : 'down'}>{x.exit!.kind === 'tp' ? 'objectif' : 'stop'} {sgn(x.exit!.pips * toPts, 0)}</td>
+                      <td className={x.exit!.pips > 0 ? 'up' : 'down'}>{x.exit!.kind === 'tp' ? 'objectif' : x.exit!.kind === 'close' ? 'fermeture' : 'stop'} {sgn(x.exit!.pips * toPts, 0)}{x.lot && x.lot !== 1 ? ` ×${x.lot}` : ''}</td>
                     </tr>
                   ))}
                 </tbody>
