@@ -8,6 +8,7 @@ import type { Candle } from './api'
 import { aiModelName, aiParamDefs, aiParamsOf, aiServerParamDefs, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
 import { aiContext, aiResult, aiServerSeries, closedCandles } from './aiClient'
 import { detectFigures, figureParams } from './figures'
+import { DERIV_FEES, tradeCalc } from './instruments'
 
 export interface ToolSignal {
   time: number                  // ouverture de la bougie du signal (le signal est connu à sa clôture)
@@ -15,11 +16,12 @@ export interface ToolSignal {
   price: number                 // clôture de la bougie = prix d'entrée
   detail: string                // ex. « RSI 34,2 · bande basse 1,08113 »
   label?: string                // nom court du motif (ex. « Avalement ») ; sinon le nom de l'outil
-  exit?: { time: number; price: number; pips: number; kind: 'tp' | 'sl' }
+  exit?: { time: number; price: number; pips: number; kind: 'tp' | 'sl' | 'close' }   // close = fermeture générale (hedging)
   open?: boolean                // trade encore en cours sur la dernière bougie
   tp?: number                   // niveaux de sortie (prix) du trade simulé
   sl?: number
   mark?: boolean                // repère seulement (ex. signal de l'UT supérieure recherché) : ni trade ni bilan
+  lot?: number                  // multiplicateur du lot de base (hedging) ; absent = 1
   blocked?: string              // trade NON pris : bloqué par un suppresseur de biais (raison) ; résultat simulé à part
 }
 
@@ -46,6 +48,8 @@ export interface SignalToolDef {
   note: string                  // ce que nos évaluations en disent (affiché sous le bilan)
   /** signaux bruts : indice de la bougie, sens ; une figure peut proposer son objectif et son stop (prix) */
   detect: (bars: Candle[], p: Record<string, number>, pip: number) => RawSignal[]
+  /** outil qui gère lui-même ses trades (ex. hedging) : liste complète des trades, sorties comprises */
+  simulate?: (bars: Candle[], p: Record<string, number>, pip: number) => ToolSignal[]
 }
 
 export interface RawSignal { i: number; side: 'up' | 'down'; detail: string; label?: string; target?: number; stop?: number; mark?: boolean }
@@ -108,6 +112,90 @@ function figures(b: Candle[], p: Record<string, number>): RawSignal[] {
   return detectFigures(b, p).map((f) => ({ i: f.j, side: f.side, label: f.label, target: f.target, stop: f.stop, detail: f.detail }))
 }
 
+// ---- RSI / Bollinger ----------------------------------------------------------------------------------
+function rsiBol(b: Candle[], p: Record<string, number>): RawSignal[] {
+  const cl = b.map((x) => x.close)
+  const r = rsiSeries(cl, p.rsi), bb = bollingerSeries(cl, p.bb, p.k)
+  const out: RawSignal[] = []
+  for (let i = 0; i < b.length; i++) {
+    const v = r[i], lo = bb.low[i], up = bb.up[i]
+    if (v == null || lo == null || up == null) continue
+    if (v < p.buy && b[i].low <= lo) out.push({ i, side: 'up', detail: `RSI ${fr(v, 1)} · bande basse ${px(lo)}` })
+    else if (v > p.sell && b[i].high >= up) out.push({ i, side: 'down', detail: `RSI ${fr(v, 1)} · bande haute ${px(up)}` })
+  }
+  return out
+}
+
+// ---- hedging -----------------------------------------------------------------------------------------
+/**
+ * Cycle de hedging, bougie par bougie (sur bougies clôturées). Dans une bougie : d'abord les niveaux des trades déjà
+ * ouverts (si le niveau du hedge ET l'objectif d'un trade sont touchés dans la même bougie, on compte le hedge, pas
+ * l'objectif : hypothèse prudente) ; les trades ouverts pendant la bougie ne sont examinés qu'à la suivante. Puis
+ * la perte max, au pire extrême de la bougie, et l'objectif du cycle, à la clôture. Entrée d'un cycle à la clôture
+ * de la bougie du signal RSI / Bollinger.
+ */
+function hedging(b: Candle[], p: Record<string, number>, pip: number): ToolSignal[] {
+  const symbol = aiContext().symbol
+  const fees = { ...DERIV_FEES, commission_value: p.comm }
+  const sig = new Map(rsiBol(b, p).map((r) => [r.i, r]))
+  type T = { s: ToolSignal; dir: number; lot: number; tp: number; lvl: number; hedged: boolean; at: number }
+  const out: ToolSignal[] = []
+  let balance = p.solde, open: T[] = [], start = 0, cycle = 0, count = 0
+  const money = (t: T, price: number) => { const c = tradeCalc(symbol, t.s.price, price, p.lot * t.lot, fees); return t.dir > 0 ? c.netBuy : c.netSell }
+  const float = (price: number) => open.reduce((a, t) => a + money(t, price), 0)
+  const atStop = p.hedgeOn !== 1, atOpen = p.hedgeOn >= 1      // 0 = au niveau du stop, 1 = à l'ouverture, 2 = les deux
+  /** ouvre un trade ; `auto` = contrepartie ouverte automatiquement (elle n'en ouvre pas d'autre à son tour) */
+  const add = (i: number, dir: number, price: number, lot: number, label: string, detail: string, auto = false) => {
+    if (count >= p.maxTrades) return
+    count++
+    const lvl = price - dir * p.sl * pip
+    const s: ToolSignal = { time: b[i].time, side: dir > 0 ? 'up' : 'down', price, label, detail: `Cycle ${cycle} · ${detail}`, lot,
+                            tp: price + dir * p.tp * pip, ...(atStop ? { sl: lvl } : {}) }
+    out.push(s)
+    open.push({ s, dir, lot, tp: s.tp!, lvl, hedged: !atStop, at: i })
+    // hedge « à l'ouverture » : la position contraire s'ouvre tout de suite, au même prix
+    if (atOpen && !auto) add(i, -dir, price, Math.round(lot * p.mult * 1000) / 1000, 'Hedge', `hedge à l'ouverture ${dir > 0 ? "de l'achat" : 'de la vente'} à ${px(price)}`, true)
+  }
+  const close = (t: T, i: number, price: number, kind: 'tp' | 'close') => {
+    t.s.exit = { time: b[i].time, price, pips: (t.dir * (price - t.s.price)) / pip, kind }
+    balance += money(t, price)
+  }
+  for (let i = 0; i < b.length; i++) {
+    const x = b[i]
+    if (open.length) {
+      for (const t of [...open]) {
+        if (t.at >= i) continue
+        const lvlHit = !t.hedged && (t.dir > 0 ? x.low <= t.lvl : x.high >= t.lvl)
+        const tpHit = t.dir > 0 ? x.high >= t.tp : x.low <= t.tp
+        if (lvlHit) {                                   // hedge : le trade reste ouvert, un trade opposé s'ouvre au niveau
+          t.hedged = true
+          add(i, -t.dir, t.lvl, Math.round(t.lot * p.mult * 1000) / 1000, 'Hedge', `hedge au stop ${t.s.side === 'up' ? "de l'achat" : 'de la vente'} à ${px(t.s.price)}`, true)
+        } else if (tpHit) {                             // objectif : clôturé, nouveau trade dans le même sens
+          close(t, i, t.tp, 'tp')
+          open = open.filter((y) => y !== t)
+          add(i, t.dir, t.tp, t.lot, 'Relance', `relance après l'objectif à ${px(t.tp)}`)
+        }
+      }
+      // perte max (au pire extrême de la bougie), puis objectif du cycle (à la clôture)
+      const worstPx = float(x.high) < float(x.low) ? x.high : x.low
+      const worst = balance + float(worstPx)
+      const stop = (p.maxLoss > 0 && worst <= start * (1 - p.maxLoss / 100)) || worst <= 0
+      if (stop || balance + float(x.close) >= start * (1 + p.target / 100)) {
+        const price = stop ? worstPx : x.close
+        for (const t of open) close(t, i, price, 'close')
+        open = []
+        continue                                         // pas de nouvelle entrée sur la bougie de fermeture
+      }
+    }
+    if (!open.length && balance > 0) {
+      const r = sig.get(i)
+      if (r) { cycle++; count = 0; start = balance; add(i, r.side === 'up' ? 1 : -1, x.close, 1, 'Entrée', `entrée RSI/BOL (${r.detail})`) }
+    }
+  }
+  for (const t of open) t.s.open = true
+  return out.sort((a, c) => a.time - c.time)
+}
+
 export const SIGNAL_TOOLS: SignalToolDef[] = [
   {
     id: 'rsi-bol', name: 'RSI / Bollinger', short: 'RSI/BOL',
@@ -123,18 +211,39 @@ export const SIGNAL_TOOLS: SignalToolDef[] = [
     ],
     color: { up: '#00bcd4', down: '#ff9800' },
     note: 'Sur un an (3 paires forex, 15m à Daily), cette règle n\'a pas fait mieux que des entrées au hasard.',
-    detect: (b, p) => {
-      const cl = b.map((x) => x.close)
-      const r = rsiSeries(cl, p.rsi), bb = bollingerSeries(cl, p.bb, p.k)
-      const out: RawSignal[] = []
-      for (let i = 0; i < b.length; i++) {
-        const v = r[i], lo = bb.low[i], up = bb.up[i]
-        if (v == null || lo == null || up == null) continue
-        if (v < p.buy && b[i].low <= lo) out.push({ i, side: 'up', detail: `RSI ${fr(v, 1)} · bande basse ${px(lo)}` })
-        else if (v > p.sell && b[i].high >= up) out.push({ i, side: 'down', detail: `RSI ${fr(v, 1)} · bande haute ${px(up)}` })
-      }
-      return out
-    },
+    detect: (b, p) => rsiBol(b, p),
+  },
+  {
+    id: 'hedging', name: 'Hedging (RSI / Bollinger)', short: 'Hedge',
+    description: 'Entrée sur un signal RSI / Bollinger. Hedge-on « au niveau du stop » : si le prix atteint le niveau du stop d\'un trade, '
+      + 'ce trade reste ouvert et un trade de sens opposé s\'ouvre à ce niveau (hedge), avec le lot × multiplicateur ; et ainsi de suite. '
+      + 'Hedge-on « à l\'ouverture » : chaque trade ouvert (entrée, relance) ouvre aussitôt la position contraire au même prix ; '
+      + '« les deux » combine les deux règles. '
+      + 'Quand un trade touche son objectif, il est clôturé et un nouveau trade s\'ouvre dans le même sens, au même lot. '
+      + 'Tout est fermé quand le solde + le latent atteint +objectif % du solde au début du cycle (ou −perte max %). '
+      + 'Puis on attend le signal suivant. Les montants utilisent le solde, le lot et la commission (dans le backtest : ceux du backtest).',
+    params: [
+      { key: 'rsi', label: 'RSI : période', default: 14, min: 2, max: 200 },
+      { key: 'buy', label: 'RSI : achat sous', default: 40, min: 0, max: 100 },
+      { key: 'sell', label: 'RSI : vente au-dessus de', default: 70, min: 0, max: 100 },
+      { key: 'bb', label: 'Bollinger : période', default: 20, min: 2, max: 500 },
+      { key: 'k', label: 'Bollinger : écarts-types', default: 2, min: 0.5, max: 5, step: 0.1 },
+      { key: 'tp', label: 'Objectif de chaque trade (pips)', default: 20, min: 1, max: 5000, step: 1 },
+      { key: 'sl', label: 'Niveau du hedge (pips contre le trade)', default: 20, min: 1, max: 5000, step: 1 },
+      { key: 'target', label: 'Fermer tout à +% du solde (début du cycle)', default: 1, min: 0.01, max: 1000, step: 0.1 },
+      { key: 'maxLoss', label: 'Perte max du cycle (%, 0 = aucune)', default: 10, min: 0, max: 100, step: 0.5 },
+      { key: 'hedgeOn', label: 'Hedge-on : quand ouvrir le hedge', default: 0, min: 0, max: 2, options: ['Au niveau du stop', "À l'ouverture du trade", 'Les deux'] },
+      { key: 'mult', label: 'Multiplicateur de lot des hedges', default: 1, min: 0.1, max: 5, step: 0.1 },
+      { key: 'maxTrades', label: 'Trades max par cycle', default: 20, min: 1, max: 500, step: 1 },
+      { key: 'solde', label: 'Solde de départ ($)', default: 1000, min: 1, max: 10_000_000, step: 1 },
+      { key: 'lot', label: 'Lot de base', default: 0.1, min: 0.001, max: 1000, step: 0.01 },
+      { key: 'comm', label: 'Commission aller-retour (% du nominal)', default: 0.024, min: 0, max: 5, step: 0.001 },
+      { key: 'cost', label: 'Frais par trade (pips, bilan en pips)', default: 2.6, min: 0, max: 100, step: 0.1 },
+    ],
+    color: { up: '#26c6da', down: '#ffa726' },
+    note: 'Le hedging ne crée pas d\'avantage : il transforme beaucoup de petits gains en rares grosses pertes. Regardez le pire repli, pas seulement le % gagnant.',
+    detect: (b, p) => rsiBol(b, p),
+    simulate: (b, p, pip) => hedging(b, p, pip),
   },
   {
     id: 'bougies', name: 'Chandeliers (bougies)', short: 'Bougies',
@@ -447,6 +556,18 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
   if (!d) return null
   const q = { ...Object.fromEntries(d.params.map((x) => [x.key, x.default])), ...s.params }
   const closed = bars.slice(0, -1)
+  if (d.simulate) {                                 // l'outil gère ses trades (hedging) : bilan pondéré par le lot
+    const list = d.simulate(closed, q, pip)
+    const st: SignalStats = { signals: list.length, trades: 0, wins: 0, losses: 0, open: 0, grossPips: 0, netPips: 0,
+                              blocked: { signals: 0, trades: 0, wins: 0, grossPips: 0, netPips: 0 } }
+    for (const x of list) {
+      if (!x.exit) { st.open++; continue }
+      const w = x.lot ?? 1
+      st.trades++; if (x.exit.pips > 0) st.wins++; else st.losses++
+      st.grossPips += x.exit.pips * w; st.netPips += (x.exit.pips - q.cost) * w
+    }
+    return { uid: s.uid, label: signalToolLabel(s), tf, bars: closed.length, list, stats: st }
+  }
   const raw = d.detect(closed, q, pip)
   const tp = q.tp > 0 ? q.tp * pip : null, sl = q.sl > 0 ? q.sl * pip : null
   const exits = tp != null || sl != null || Boolean(q.figTp) || Boolean(q.figSl)
@@ -534,7 +655,7 @@ export function signalsAt(r: SignalResult, T: number, cost: number): SignalResul
       continue
     }
     st.signals++
-    if (y.exit) { st.trades++; if (y.exit.pips > 0) st.wins++; else st.losses++; st.grossPips += y.exit.pips; st.netPips += y.exit.pips - cost }
+    if (y.exit) { const w = y.lot ?? 1; st.trades++; if (y.exit.pips > 0) st.wins++; else st.losses++; st.grossPips += y.exit.pips * w; st.netPips += (y.exit.pips - cost) * w }
     else if (y.open) st.open++
   }
   return { ...r, list, stats: st }

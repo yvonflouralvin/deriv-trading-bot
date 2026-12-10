@@ -341,13 +341,13 @@ function SignalsTab(p: Props) {
                       <table className="tb-table">
                         <thead><tr><th>Bougie</th><th>Sens</th><th>Entrée</th><th>Sortie</th></tr></thead>
                         <tbody>
-                          {r.list.slice(-12).reverse().map((x) => (
-                            <tr key={`${x.time}-${x.mark ? 'r' : 's'}-${x.side}`} title={x.blocked ? `NON PRIS — ${x.blocked}\n${x.detail}` : x.detail}>
+                          {r.list.slice(-12).reverse().map((x, k) => (
+                            <tr key={`${x.time}-${x.mark ? 'r' : 's'}-${x.side}-${k}`} title={x.blocked ? `NON PRIS — ${x.blocked}\n${x.detail}` : x.detail}>
                               <td>{fmtDate(x.time)}</td>
                               <td className={x.blocked ? 'muted' : x.side === 'up' ? 'up' : 'down'}>{x.blocked ? '⛔ ' : ''}{x.mark ? (x.side === 'up' ? '🎯 sens recherché ▲' : '🎯 sens recherché ▼') : x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted small"> · {x.label}</span> : null}</td>
                               <td>{fmtPx(x.price)}</td>
                               <td className={x.exit ? (x.exit.pips > 0 ? 'up' : 'down') : 'muted'}>
-                                {x.exit ? `${x.exit.kind === 'tp' ? 'objectif' : 'stop'} ${sgn(x.exit.pips, 0)} pips` : x.open ? 'en cours' : '—'}</td>
+                                {x.exit ? `${x.exit.kind === 'tp' ? 'objectif' : x.exit.kind === 'close' ? 'fermeture' : 'stop'} ${sgn(x.exit.pips, 0)} pips` : x.open ? 'en cours' : '—'}</td>
                             </tr>
                           ))}
                         </tbody>
