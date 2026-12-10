@@ -363,3 +363,9 @@ input.invalid { border-color: var(--down); }
 .bt-attach .tb-card summary { cursor: pointer; display: flex; gap: 4px; align-items: center; }
 .bt-attach .tb-card summary button { margin-left: auto; padding: 0 4px; }
 .bt-attach .tb-card summary button + button { margin-left: 0; }
+.bt-sessions .tb-table td { vertical-align: top; }
+.bt-sessions .tb-table td div { font-size: 10px; }
+.bt-sessions .bt-sname { white-space: normal; max-width: 150px; }
+.bt-sessions .bt-sact { white-space: nowrap; }
+.bt-sessions .bt-sact button { padding: 0 3px; }
+.bt-sessions tr.on td { background: rgba(41, 98, 255, 0.15); }

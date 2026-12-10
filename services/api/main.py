@@ -12,6 +12,7 @@ REST (préfixe /api) :
   DELETE /watchlist/{symbol}
   GET    /candles?symbol&tf&limit&before
   GET    /drawings/{symbol}           dessins du Monitor
+  POST/GET /bt-sessions, GET/PATCH/DELETE /bt-sessions/{id}   séances du backtest graphique
   PUT    /drawings/{symbol}
   GET    /ai/predictions?symbol&tf&<réglages>&start&end   IA calculée par le moteur (crée la configuration)
   GET    /ai/models                   configurations IA du moteur
@@ -452,6 +453,100 @@ async def put_drawings(symbol: str, request: Request):
             INSERT INTO drawings(symbol, data, updated_at) VALUES($1, $2, now())
             ON CONFLICT (symbol) DO UPDATE SET data = EXCLUDED.data, updated_at = now()""",
             symbol, json.dumps(data))
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- #
+# Séances du backtest graphique (Monitor) : réglages + bilan + trades enregistrés
+# --------------------------------------------------------------------------- #
+class BtSessionIn(BaseModel):
+    name: str = Field("", max_length=200)
+    symbol: str = Field(..., max_length=64)
+    tf: int = Field(..., ge=1)
+    tool: str = Field(..., max_length=64)
+    period_from: str | None = Field(None, max_length=10)
+    period_to: str | None = Field(None, max_length=10)
+    settings: dict
+    summary: dict
+    trades: list = Field(default_factory=list, max_length=50_000)
+
+
+class BtSessionPatch(BaseModel):
+    name: str | None = Field(None, max_length=200)
+    summary: dict | None = None
+    trades: list | None = Field(None, max_length=50_000)
+
+
+def _day(v: str | None):
+    from datetime import date
+    try:
+        return date.fromisoformat(v) if v else None
+    except ValueError:
+        raise HTTPException(400, f"Date invalide : {v}") from None
+
+
+def _bt_session_out(r, with_trades: bool) -> dict:
+    out = {"id": r["id"], "created_at": r["created_at"].isoformat(), "updated_at": r["updated_at"].isoformat(),
+           "name": r["name"], "symbol": r["symbol"], "tf": r["tf"], "tool": r["tool"],
+           "period_from": r["period_from"].isoformat() if r["period_from"] else None,
+           "period_to": r["period_to"].isoformat() if r["period_to"] else None,
+           "settings": json.loads(r["settings"]), "summary": json.loads(r["summary"])}
+    if with_trades:
+        out["trades"] = json.loads(r["trades"])
+    return out
+
+
+@app.post("/api/bt-sessions", dependencies=[Depends(auth)], status_code=201)
+async def create_bt_session(body: BtSessionIn):
+    async with pool.acquire() as con:
+        r = await con.fetchrow("""
+            INSERT INTO bt_sessions(name, symbol, tf, tool, period_from, period_to, settings, summary, trades)
+            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *""",
+            body.name, body.symbol, body.tf, body.tool, _day(body.period_from), _day(body.period_to),
+            json.dumps(body.settings), json.dumps(body.summary), json.dumps(body.trades))
+    return _bt_session_out(r, False)
+
+
+@app.get("/api/bt-sessions", dependencies=[Depends(auth)])
+async def list_bt_sessions(symbol: str | None = None, limit: int = Query(100, ge=1, le=500)):
+    async with pool.acquire() as con:
+        rows = await con.fetch("""
+            SELECT id, created_at, updated_at, name, symbol, tf, tool, period_from, period_to, settings, summary
+            FROM bt_sessions WHERE deleted_at IS NULL AND ($1::text IS NULL OR symbol = $1)
+            ORDER BY created_at DESC LIMIT $2""", symbol, limit)
+    return [_bt_session_out(r, False) for r in rows]
+
+
+@app.get("/api/bt-sessions/{sid}", dependencies=[Depends(auth)])
+async def get_bt_session(sid: int):
+    async with pool.acquire() as con:
+        r = await con.fetchrow("SELECT * FROM bt_sessions WHERE id = $1 AND deleted_at IS NULL", sid)
+    if not r:
+        raise HTTPException(404, "Séance introuvable")
+    return _bt_session_out(r, True)
+
+
+@app.patch("/api/bt-sessions/{sid}", dependencies=[Depends(auth)])
+async def patch_bt_session(sid: int, body: BtSessionPatch):
+    async with pool.acquire() as con:
+        r = await con.fetchrow("""
+            UPDATE bt_sessions SET name = coalesce($2, name), summary = coalesce($3::jsonb, summary),
+                                   trades = coalesce($4::jsonb, trades), updated_at = now()
+            WHERE id = $1 AND deleted_at IS NULL RETURNING *""", sid, body.name,
+            json.dumps(body.summary) if body.summary is not None else None,
+            json.dumps(body.trades) if body.trades is not None else None)
+    if not r:
+        raise HTTPException(404, "Séance introuvable")
+    return _bt_session_out(r, False)
+
+
+@app.delete("/api/bt-sessions/{sid}", dependencies=[Depends(auth)])
+async def hide_bt_session(sid: int):
+    """masque la séance (les données restent en base)"""
+    async with pool.acquire() as con:
+        res = await con.execute("UPDATE bt_sessions SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL", sid)
+    if res.endswith(" 0"):
+        raise HTTPException(404, "Séance introuvable")
     return {"ok": True}
 
 
