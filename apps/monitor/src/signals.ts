@@ -143,13 +143,18 @@ function hedging(b: Candle[], p: Record<string, number>, pip: number): ToolSigna
   let balance = p.solde, open: T[] = [], start = 0, cycle = 0, count = 0
   const money = (t: T, price: number) => { const c = tradeCalc(symbol, t.s.price, price, p.lot * t.lot, fees); return t.dir > 0 ? c.netBuy : c.netSell }
   const float = (price: number) => open.reduce((a, t) => a + money(t, price), 0)
-  const add = (i: number, dir: number, price: number, lot: number, label: string, detail: string) => {
+  const atStop = p.hedgeOn !== 1, atOpen = p.hedgeOn >= 1      // 0 = au niveau du stop, 1 = à l'ouverture, 2 = les deux
+  /** ouvre un trade ; `auto` = contrepartie ouverte automatiquement (elle n'en ouvre pas d'autre à son tour) */
+  const add = (i: number, dir: number, price: number, lot: number, label: string, detail: string, auto = false) => {
     if (count >= p.maxTrades) return
     count++
+    const lvl = price - dir * p.sl * pip
     const s: ToolSignal = { time: b[i].time, side: dir > 0 ? 'up' : 'down', price, label, detail: `Cycle ${cycle} · ${detail}`, lot,
-                            tp: price + dir * p.tp * pip, sl: price - dir * p.sl * pip }
+                            tp: price + dir * p.tp * pip, ...(atStop ? { sl: lvl } : {}) }
     out.push(s)
-    open.push({ s, dir, lot, tp: s.tp!, lvl: s.sl!, hedged: false, at: i })
+    open.push({ s, dir, lot, tp: s.tp!, lvl, hedged: !atStop, at: i })
+    // hedge « à l'ouverture » : la position contraire s'ouvre tout de suite, au même prix
+    if (atOpen && !auto) add(i, -dir, price, Math.round(lot * p.mult * 1000) / 1000, 'Hedge', `hedge à l'ouverture ${dir > 0 ? "de l'achat" : 'de la vente'} à ${px(price)}`, true)
   }
   const close = (t: T, i: number, price: number, kind: 'tp' | 'close') => {
     t.s.exit = { time: b[i].time, price, pips: (t.dir * (price - t.s.price)) / pip, kind }
@@ -164,7 +169,7 @@ function hedging(b: Candle[], p: Record<string, number>, pip: number): ToolSigna
         const tpHit = t.dir > 0 ? x.high >= t.tp : x.low <= t.tp
         if (lvlHit) {                                   // hedge : le trade reste ouvert, un trade opposé s'ouvre au niveau
           t.hedged = true
-          add(i, -t.dir, t.lvl, Math.round(t.lot * p.mult * 1000) / 1000, 'Hedge', `hedge de ${t.s.side === 'up' ? "l'achat" : 'la vente'} à ${px(t.s.price)}`)
+          add(i, -t.dir, t.lvl, Math.round(t.lot * p.mult * 1000) / 1000, 'Hedge', `hedge au stop ${t.s.side === 'up' ? "de l'achat" : 'de la vente'} à ${px(t.s.price)}`, true)
         } else if (tpHit) {                             // objectif : clôturé, nouveau trade dans le même sens
           close(t, i, t.tp, 'tp')
           open = open.filter((y) => y !== t)
@@ -210,8 +215,10 @@ export const SIGNAL_TOOLS: SignalToolDef[] = [
   },
   {
     id: 'hedging', name: 'Hedging (RSI / Bollinger)', short: 'Hedge',
-    description: 'Entrée sur un signal RSI / Bollinger. Si le prix atteint le niveau du stop d\'un trade, ce trade reste ouvert et '
-      + 'un trade de sens opposé s\'ouvre à ce niveau (hedge), avec le lot × multiplicateur ; et ainsi de suite pour chaque hedge. '
+    description: 'Entrée sur un signal RSI / Bollinger. Hedge-on « au niveau du stop » : si le prix atteint le niveau du stop d\'un trade, '
+      + 'ce trade reste ouvert et un trade de sens opposé s\'ouvre à ce niveau (hedge), avec le lot × multiplicateur ; et ainsi de suite. '
+      + 'Hedge-on « à l\'ouverture » : chaque trade ouvert (entrée, relance) ouvre aussitôt la position contraire au même prix ; '
+      + '« les deux » combine les deux règles. '
       + 'Quand un trade touche son objectif, il est clôturé et un nouveau trade s\'ouvre dans le même sens, au même lot. '
       + 'Tout est fermé quand le solde + le latent atteint +objectif % du solde au début du cycle (ou −perte max %). '
       + 'Puis on attend le signal suivant. Les montants utilisent le solde, le lot et la commission (dans le backtest : ceux du backtest).',
@@ -225,6 +232,7 @@ export const SIGNAL_TOOLS: SignalToolDef[] = [
       { key: 'sl', label: 'Niveau du hedge (pips contre le trade)', default: 20, min: 1, max: 5000, step: 1 },
       { key: 'target', label: 'Fermer tout à +% du solde (début du cycle)', default: 1, min: 0.01, max: 1000, step: 0.1 },
       { key: 'maxLoss', label: 'Perte max du cycle (%, 0 = aucune)', default: 10, min: 0, max: 100, step: 0.5 },
+      { key: 'hedgeOn', label: 'Hedge-on : quand ouvrir le hedge', default: 0, min: 0, max: 2, options: ['Au niveau du stop', "À l'ouverture du trade", 'Les deux'] },
       { key: 'mult', label: 'Multiplicateur de lot des hedges', default: 1, min: 0.1, max: 5, step: 0.1 },
       { key: 'maxTrades', label: 'Trades max par cycle', default: 20, min: 1, max: 500, step: 1 },
       { key: 'solde', label: 'Solde de départ ($)', default: 1000, min: 1, max: 10_000_000, step: 1 },
