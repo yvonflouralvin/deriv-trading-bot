@@ -229,14 +229,16 @@ class Collector:
                 # incrémental : on repart de la dernière bougie connue
                 start = max(wanted, int(last))
                 got += await self.fetch_candles(symbol, tf, start - start % tf, now)   # début de période aligné
-                # historique plus ancien demandé (ex. passage de 7 à 365 jours) : une seule tentative
+                # historique plus ancien demandé (ex. passage de 7 à 365 jours) : une seule tentative RÉUSSIE.
+                # Si Deriv interrompt le chargement (RateLimit…), l'erreur remonte, la clé n'est pas marquée et la
+                # synchronisation suivante reprend là où on s'est arrêté (les pages déjà reçues sont en base).
                 async with self.pool.acquire() as con:
                     first = await con.fetchval(
                         "SELECT extract(epoch FROM min(ts))::bigint FROM candles WHERE symbol=$1 AND tf=$2", symbol, tf)
                 key = (symbol, tf, tf_days)
                 if first and first > wanted + tf and key not in self.deep_tried:
-                    self.deep_tried.add(key)
                     older = await self.fetch_candles(symbol, tf, wanted, int(first) - 1)
+                    self.deep_tried.add(key)
                     got += older
                     if older:
                         log.info("Historique ancien %s %ss : %d bougies", symbol, tf, older)
