@@ -107,6 +107,7 @@ interface Props {
   /** panneaux venus de l'ancienne colonne de droite (watchlist, tendances, stratégies) */
   panels: Record<'watchlist' | 'trends' | 'strategies', ReactNode>
   onClose?: () => void
+  hideTabs?: ToolboxTab[]        // onglets masqués (ex. Trading pendant un backtest)
 }
 
 export default function Toolbox(p: Props) {
@@ -114,7 +115,7 @@ export default function Toolbox(p: Props) {
     <aside className="toolbox">
       <div className="tb-head">
         <div className="tabs tb-tabs">
-          {TABS.map((x) => <button key={x.id} className={p.tab === x.id ? 'on' : ''} onClick={() => p.onTab(x.id)}>{x.label}</button>)}
+          {TABS.filter((x) => !p.hideTabs?.includes(x.id)).map((x) => <button key={x.id} className={p.tab === x.id ? 'on' : ''} onClick={() => p.onTab(x.id)}>{x.label}</button>)}
         </div>
         {p.onClose && <button title="Fermer la boîte à outils" onClick={p.onClose}>✕</button>}
       </div>
@@ -125,7 +126,7 @@ export default function Toolbox(p: Props) {
         {p.tab === 'projection' && <ProjectionTab {...p} />}
         {p.tab === 'objects' && <ObjectsTab {...p} />}
         {p.tab === 'news' && <NewsTab symbol={p.symbol} prefs={p.newsPrefs} onPrefs={p.onNewsPrefs} />}
-        {p.tab === 'trading' && <TradingTab {...p} />}
+        {p.tab === 'trading' && !p.hideTabs?.includes('trading') && <TradingTab {...p} />}
       </div>
     </aside>
   )

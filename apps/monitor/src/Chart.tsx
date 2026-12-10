@@ -25,7 +25,8 @@ import {
 import { indicatorDef, shownOnTf, type IndicatorInstance } from './indicators'
 import { forTf, tvInterval, type WithTfs } from './drawingVis'
 import { MEASURE_KINDS, pipSize, tradeCalc, usd, type FeeModel } from './instruments'
-import { computeSignals, signalToolDef, type SignalInstance, type SignalResult } from './signals'
+import { computeSignals, signalsAt, signalToolDef, type SignalInstance, type SignalResult } from './signals'
+import { TradeLinesPrimitive, type TradeSegment } from './tradeLines'
 import { AI_READY_EVENT, setAiContext } from './aiClient'
 import { invertBars, projectionStats, type ProjectionInstance, type ProjectionStats } from './projection'
 import { ZonesPrimitive, detectZones, type Zone, type ZoneSettings } from './zones'
@@ -38,6 +39,27 @@ export interface ChartHandle {
   freezeZone: (z: Zone) => void
   /** UT (secondes) où l'objet est affiché ; null = toutes */
   setDrawingTfs: (id: string, tfs: number[] | null) => void
+  /** relecture (backtest) : afficher l'historique jusqu'à la bougie `cur` de la source */
+  replayTo?: (cur: number) => void
+  /** relecture : cadrer le graphique sur une période */
+  showRange?: (from: number, to: number) => void
+}
+
+/** ce que le backtest ajoute au graphique à l'heure T : trades de la stratégie testée, solde, trade en cours */
+export interface ReplayDecor {
+  markers: SeriesMarker<Time>[]
+  segments: TradeSegment[]
+  equity: { time: number; value: number }[]
+  lines: { price: number; color: string; title: string; dotted?: boolean }[]
+}
+/** source de la relecture : toutes les bougies chargées, la bougie affichée et le décor du backtest */
+export interface ReplaySource {
+  id: number                       // change à chaque lancement
+  symbol: string
+  tf: number
+  bars: Candle[]
+  cur: number                      // dernière bougie affichée (-1 = rien)
+  decor: (T: number) => ReplayDecor
 }
 
 interface Props {
@@ -73,9 +95,13 @@ interface Props {
   onToolDone: () => void
   onLive: (connected: boolean) => void
   onError: (e: unknown) => void
+  /** relecture d'un backtest : le graphique n'affiche que les bougies déjà jouées, sans flux temps réel ; dessins à part */
+  replay?: ReplaySource | null
 }
 
 const t = (s: number) => s as UTCTimestamp
+/** dessins de la relecture : rangés à part de ceux du graphique réel (ils seraient tracés « dans le futur ») */
+const drawKeyOf = (symbol: string, replay: boolean) => (replay ? `backtest:${symbol}` : symbol)
 
 export default function Chart(p: Props) {
   const box = useRef<HTMLDivElement>(null)
@@ -106,7 +132,12 @@ export default function Chart(p: Props) {
   const band = useRef<HTMLCanvasElement>(null)
   const bandFrame = useRef(0)
   // gen : numéro du chargement en cours (incrémenté à chaque changement d'actif / d'UT) ; ready : bougies initiales reçues
-  const view = useRef({ symbol: p.symbol, tf: p.tf, loading: false, exhausted: false, importing: false, gen: 0, ready: false })
+  const view = useRef({ symbol: p.symbol, tf: p.tf, loading: false, exhausted: false, importing: false, gen: 0, ready: false, drawKey: p.symbol, replay: false })
+  const replaySigs = useRef<Map<string, SignalResult | null>>(new Map())   // relecture : outils calculés une fois sur toute la période
+  const replayLines = useRef<IPriceLine[]>([])
+  const segs = useRef<TradeLinesPrimitive | null>(null)
+  const equity = useRef<ISeriesApi<'Line'> | null>(null)
+  const replayTimer = useRef<number | undefined>(undefined)
   const latest = useRef(p)
   latest.current = p
   const [legend, setLegend] = useState<Candle | null>(null)
@@ -137,6 +168,8 @@ export default function Chart(p: Props) {
     markers.current = createSeriesMarkers(s, [])
     zonesPrim.current = new ZonesPrimitive()
     s.attachPrimitive(zonesPrim.current)
+    segs.current = new TradeLinesPrimitive()
+    s.attachPrimitive(segs.current)
 
     const dm = new DrawingManager(c, s, { magnet: 'weak', formatLabel: measureLabel })
     drawings.current = dm
@@ -144,7 +177,7 @@ export default function Chart(p: Props) {
     dm.on('change', () => {
       if (view.current.importing) return
       window.clearTimeout(saveTimer)
-      const sym = view.current.symbol
+      const sym = view.current.drawKey
       saveTimer = window.setTimeout(() => {
         api.saveDrawings(sym, dm.exportJSON()).catch(latest.current.onError)
       }, 600)
@@ -169,6 +202,8 @@ export default function Chart(p: Props) {
           void _old
           dm.update(forTf((tfs && tfs.length ? { ...rest, tfs } : rest) as WithTfs, view.current.tf))
         },
+        replayTo: (cur) => replayTo(cur),
+        showRange: (from, to) => c.timeScale().setVisibleRange({ from: t(from), to: t(to) }),
         freezeZone: (z) => {
           const last = bars.current[bars.current.length - 1]?.time ?? z.last
           const nd = buildNewDrawing('rectangle', [{ time: t(z.first), price: z.high }, { time: t(last), price: z.low }])
@@ -251,6 +286,7 @@ export default function Chart(p: Props) {
   // ---- temps réel ----------------------------------------------------------
   function onLive(m: LiveMessage) {
     const v = view.current
+    if (v.replay) return                          // relecture : aucun flux temps réel
     if (m.type === 'sim') { latest.current.onSim?.(); return }
     if (m.type === 'tick' && m.symbol === v.symbol) {
       const now = performance.now()
@@ -277,9 +313,13 @@ export default function Chart(p: Props) {
   // ---- changement d'actif ou d'unité de temps --------------------------------
   useEffect(() => {
     const v = view.current
+    const rp = p.replay ?? null
     v.symbol = p.symbol
     v.tf = p.tf
-    v.exhausted = false
+    v.replay = rp != null
+    v.drawKey = drawKeyOf(p.symbol, v.replay)
+    v.exhausted = v.replay                        // relecture : pas d'historique plus ancien à charger
+    replaySigs.current = new Map()
     v.gen += 1
     v.ready = false
     v.loading = false
@@ -299,9 +339,12 @@ export default function Chart(p: Props) {
     drawings.current?.setInterval(tvInterval(p.tf))
     let cancelled = false
 
-    Promise.all([api.candles(p.symbol, p.tf), api.drawings(p.symbol)])
+    const source = rp ? Promise.resolve([] as Candle[]) : api.candles(p.symbol, p.tf)
+    Promise.all([source, api.drawings(v.drawKey)])
       .then(([candles, saved]) => {
         if (cancelled || gen !== v.gen || !series.current) return
+        // relecture : les bougies déjà jouées au moment où le chargement se termine
+        if (rp) { const src = latest.current.replay ?? rp; candles = src.bars.slice(0, src.cur + 1) }
         candles = cleanBars(candles)
         bars.current = candles
         // précision de l'axe des prix adaptée à l'actif (ex. 5 décimales pour EUR/USD, 3 pour USD/JPY)
@@ -322,9 +365,11 @@ export default function Chart(p: Props) {
         redrawMarkers()
         renderIndicators()
         loadProjections()
+        applyDecor()
         if (candles.length) latest.current.onPrice?.(candles[candles.length - 1].close)
-        if (candles.length) loadTrends(candles[0].time)
-        if (candles.length) {
+        if (rp && rp.bars.length) loadTrends(rp.bars[0].time)
+        else if (candles.length) loadTrends(candles[0].time)
+        if (candles.length && !rp) {
           api.trades({ symbol: p.symbol, since: candles[0].time, limit: 2000 }).then((ts) => {
             if (cancelled) return
             trades.current = new Map(ts.map((t) => [t.id, t]))
@@ -346,7 +391,49 @@ export default function Chart(p: Props) {
       .catch((e) => { if (!cancelled) p.onError(e) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.symbol, p.tf])
+  }, [p.symbol, p.tf, p.replay?.id ?? 0])
+
+  // ---- relecture (backtest) ---------------------------------------------------------
+  /** affiche l'historique de la source jusqu'à la bougie `cur` ; le reste (indicateurs, zones…) suit 4 fois par seconde */
+  function replayTo(cur: number) {
+    const src = latest.current.replay, s = series.current, v = view.current
+    if (!src || !s || !v.replay || !v.ready) return       // pas encore chargé : le chargement prendra la bougie en cours
+    cur = Math.min(src.bars.length - 1, cur)
+    const prev = bars.current.length - 1
+    const bar = (b: Candle) => ({ ...b, time: t(b.time) })
+    if (cur < prev || cur - prev > 200 || prev < 0 || bars.current[prev]?.time !== src.bars[prev]?.time) {
+      bars.current = src.bars.slice(0, cur + 1)
+      s.setData(bars.current.map(bar))
+      chart.current?.timeScale().scrollToRealTime()
+    } else {
+      for (let i = prev + 1; i <= cur; i++) { bars.current.push(src.bars[i]); s.update(bar(src.bars[i])) }
+    }
+    const last = bars.current[bars.current.length - 1] ?? null
+    setLegend(last)
+    setCount(bars.current.length)
+    if (last) latest.current.onPrice?.(last.close)
+    redrawMarkers()
+    applyDecor()
+    scheduleBand()
+    if (replayTimer.current === undefined) {
+      replayTimer.current = window.setTimeout(() => { replayTimer.current = undefined; renderIndicators(); renderProjections() }, 250)
+    }
+  }
+  useEffect(() => () => window.clearTimeout(replayTimer.current), [])
+
+  /** décor du backtest : lignes des trades, solde, niveaux du trade en cours */
+  function applyDecor() {
+    const src = latest.current.replay, s = series.current
+    const T = bars.current[bars.current.length - 1]?.time
+    const d = src && T != null && view.current.replay ? src.decor(T) : null
+    segs.current?.setSegments(d?.segments ?? [])
+    equity.current?.setData((d?.equity ?? []).map((x) => ({ time: t(x.time), value: x.value })))
+    if (s) {
+      replayLines.current.forEach((l) => s.removePriceLine(l))
+      replayLines.current = (d?.lines ?? []).map((l) => s.createPriceLine({ price: l.price, color: l.color, lineWidth: 1,
+        lineStyle: l.dotted ? LineStyle.Dotted : LineStyle.Dashed, axisLabelVisible: true, title: l.title }))
+    }
+  }
 
   // ---- bande de tendance multi-timeframe ------------------------------------------
   function loadTrends(since?: number) {
@@ -486,7 +573,7 @@ export default function Chart(p: Props) {
   useEffect(() => { renderIndicators() }, [p.indicators]) // eslint-disable-line react-hooks/exhaustive-deps
   // les réseaux IA s'entraînent dans un Web Worker : redessiner quand un résultat arrive
   useEffect(() => {
-    const on = () => { redrawMarkers(); renderIndicators() }
+    const on = () => { replaySigs.current = new Map(); redrawMarkers(); renderIndicators() }
     window.addEventListener(AI_READY_EVENT, on)
     return () => window.removeEventListener(AI_READY_EVENT, on)
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
@@ -543,7 +630,7 @@ export default function Chart(p: Props) {
     const c = chart.current
     if (!c) return
     const list = latest.current.indicators.filter((i) => i.visible && indicatorDef(i.id) && shownOnTf(i.tfs, view.current.tf))
-    const key = JSON.stringify(list.map((i) => [i.uid, i.id, i.params, i.colors]))
+    const key = JSON.stringify([view.current.replay, list.map((i) => [i.uid, i.id, i.params, i.colors])])
     const outs = list.map((i) => ({ i, def: indicatorDef(i.id)!, out: indicatorDef(i.id)!.compute(bars.current, i.params, i.colors) }))
     if (key !== indSeries.current.key) {
       indSeries.current.series.forEach((x) => c.removeSeries(x))
@@ -571,7 +658,15 @@ export default function Chart(p: Props) {
           created.push(sr)
         })
       }
+      // relecture : courbe du solde du backtest dans le dernier panneau
+      equity.current = null
+      if (view.current.replay) {
+        equity.current = c.addSeries(LineSeries, { color: '#f5c542', lineWidth: 2, title: 'solde $', priceLineVisible: false,
+                                                   priceFormat: { type: 'price', precision: 2, minMove: 0.01 } }, ++pane)
+        created.push(equity.current)
+      }
       indSeries.current = { key, series: created }
+      if (equity.current) applyDecor()
       c.panes().forEach((pn, k) => pn.setStretchFactor(k === 0 ? 4 : 1))   // panneaux d'indicateurs de taille égale
       scheduleBand()
     }
@@ -597,7 +692,10 @@ export default function Chart(p: Props) {
       if (!have && recent) continue
       const limit = have ? 10 : Math.min(5000, Math.max(1500, bars.current.length + 50))
       const tf = v.tf
-      api.candles(sym, tf, undefined, limit).then((got) => {
+      const src = latest.current.replay
+      // relecture : les bougies de la période rejouée (jusqu'à sa fin), pas les plus récentes
+      const before = v.replay && src?.bars.length ? src.bars[src.bars.length - 1].time + tf : undefined
+      api.candles(sym, tf, before, v.replay ? 5000 : limit).then((got) => {
         const m = new Map((projData.current.get(key) ?? []).map((b) => [b.time, b]))
         for (const b of got) m.set(b.time, b)
         projData.current.set(key, [...m.values()].sort((a, b) => a.time - b.time))
@@ -659,7 +757,7 @@ export default function Chart(p: Props) {
 
   useEffect(() => { loadProjections() }, [p.projections]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    const id = window.setInterval(() => loadProjections(true), 15_000)     // suivre le direct des actifs projetés
+    const id = window.setInterval(() => { if (!view.current.replay) loadProjections(true) }, 15_000)     // suivre le direct des actifs projetés
     return () => window.clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -670,6 +768,7 @@ export default function Chart(p: Props) {
     if (!s) return
     posLines.current.forEach((l) => s.removePriceLine(l))
     posLines.current = []
+    if (p.replay) return
     for (const o of p.simOrders) {
       if (o.status !== 'pending' || o.symbol !== view.current.symbol) continue
       posLines.current.push(s.createPriceLine({ price: o.price, color: o.side === 'buy' ? '#82a7ff' : '#ff9e57', lineWidth: 1,
@@ -705,10 +804,12 @@ export default function Chart(p: Props) {
     const m: SeriesMarker<Time>[] = []
 
     const L = latest.current
+    const replay = view.current.replay
+    const T = bars.current[bars.current.length - 1]?.time ?? 0
     if (L.showTrades) {
       const colors = { open: '#2962ff', won: '#26a69a', lost: '#ef5350', error: '#787b86' }
       for (const tr of trades.current.values()) {
-        if (tr.entry_time < first || (tr.strategy_id != null && L.hiddenSignals.includes(tr.strategy_id))) continue
+        if (tr.entry_time < first || (replay && tr.entry_time > T) || (tr.strategy_id != null && L.hiddenSignals.includes(tr.strategy_id))) continue
         const label = `${tr.mode === 'demo' ? 'D' : 'P'}${tr.profit != null ? ` ${tr.profit > 0 ? '+' : ''}${tr.profit.toFixed(2)}` : tr.status === 'error' ? ' ⚠' : ''}`
         m.push({
           time: t(snap(tr.entry_time)),
@@ -724,7 +825,15 @@ export default function Chart(p: Props) {
     for (const s of L.signalTools) {
       const d = signalToolDef(s.id)
       if (!d || !s.visible || !shownOnTf(s.tfs, tf) || bars.current.length < 3) continue
-      const r = computeSignals(s, bars.current, pipSize(view.current.symbol), tf)
+      let r: SignalResult | null
+      if (replay) {
+        // relecture : calcul unique sur toute la période (outil causal), puis coupé à la bougie affichée
+        const src = L.replay, key = JSON.stringify(s)
+        if (!replaySigs.current.has(key)) replaySigs.current.set(key, src ? computeSignals(s, [...src.bars, src.bars[src.bars.length - 1]], pipSize(view.current.symbol), tf) : null)
+        const full = replaySigs.current.get(key)
+        const q = { ...Object.fromEntries(d.params.map((x) => [x.key, x.default])), ...s.params }
+        r = full ? { ...signalsAt(full, T, q.cost ?? 0), bars: bars.current.length } : null
+      } else r = computeSignals(s, bars.current, pipSize(view.current.symbol), tf)
       if (!r) continue
       results.push(r)
       for (const x of r.list) {
@@ -749,7 +858,8 @@ export default function Chart(p: Props) {
     }
     const key = `${view.current.symbol}|${tf}|${JSON.stringify(L.signalTools)}|` + results.map((r) => `${r.uid}:${r.bars}:${r.list.length}:${r.stats.trades}:${r.stats.open}:${r.stats.blocked.trades}:${r.list[r.list.length - 1]?.time ?? 0}`).join(',')
     if (key !== signalsKey.current) { signalsKey.current = key; L.onToolSignals?.(results) }
-    if (L.overlay && L.overlay.symbol === view.current.symbol && L.overlay.tf === tf) {
+    if (replay && L.replay) m.push(...L.replay.decor(T).markers)     // trades de la stratégie testée
+    if (!replay && L.overlay && L.overlay.symbol === view.current.symbol && L.overlay.tf === tf) {
       for (const bt of L.overlay.trades) {
         if (bt.time < first) continue
         m.push({
@@ -761,7 +871,7 @@ export default function Chart(p: Props) {
         })
       }
     }
-    for (const pos of L.simPositions) {
+    for (const pos of replay ? [] : L.simPositions) {
       if (pos.symbol !== view.current.symbol || pos.entry_time < first) continue
       const buy = pos.side === 'buy'
       m.push({ time: t(snap(pos.entry_time)), position: buy ? 'belowBar' : 'aboveBar', shape: buy ? 'arrowUp' : 'arrowDown',

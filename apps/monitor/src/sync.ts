@@ -23,7 +23,9 @@ export function viewUrl(v: View): string {
   return v === 'tout' ? window.location.pathname : `${window.location.pathname}?vue=${v}`
 }
 
-export type ChartCmd = { [K in keyof ChartHandle]: { name: K; args: Parameters<ChartHandle[K]> } }[keyof ChartHandle] | { name: 'clear'; args: [] }
+/** commandes transmises entre onglets (la relecture du backtest reste locale à son onglet) */
+type RemoteCmd = Exclude<keyof ChartHandle, 'replayTo' | 'showRange'>
+export type ChartCmd = { [K in RemoteCmd]: { name: K; args: Parameters<ChartHandle[K]> } }[RemoteCmd] | { name: 'clear'; args: [] }
 
 export type SyncMsg =
   | { type: 'hello' }                                           // un onglet s'ouvre : demande l'état des autres
