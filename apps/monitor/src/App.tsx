@@ -220,7 +220,7 @@ export default function App() {
 
   if (ready === 'loading') return <div className="center muted">Connexion…</div>
   if (ready === 'login') return <Login onDone={start} />
-  if (view === 'backtest') return <Backtest symbol={prefs.symbol} tf={prefs.tf} timeframes={timeframes} chartTools={mine.signalTools} onError={onError} />
+  if (view === 'backtest') return <Backtest symbol={prefs.symbol} tf={prefs.tf} timeframes={timeframes} chartTools={mine.signalTools} chartIndicators={mine.indicators} onError={onError} />
 
   const tfLabel = timeframes.find((t) => t.tf === prefs.tf)?.label ?? `${prefs.tf}s`
   const barProps = {
