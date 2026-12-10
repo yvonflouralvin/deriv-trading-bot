@@ -436,3 +436,22 @@ $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS ai_scans_created ON ai_scans;
 CREATE TRIGGER ai_scans_created AFTER INSERT ON ai_scans FOR EACH ROW EXECUTE FUNCTION notify_ai_scans();
+
+-- Séances du backtest graphique (Monitor) : réglages, bilan et trades, pour les retrouver et les comparer.
+-- Une séance supprimée depuis le Monitor est seulement masquée (deleted_at).
+CREATE TABLE IF NOT EXISTS bt_sessions (
+    id          bigserial PRIMARY KEY,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    updated_at  timestamptz NOT NULL DEFAULT now(),
+    name        text NOT NULL DEFAULT '',
+    symbol      text NOT NULL,
+    tf          integer NOT NULL,
+    tool        text NOT NULL,
+    period_from date,
+    period_to   date,
+    settings    jsonb NOT NULL,
+    summary     jsonb NOT NULL,
+    trades      jsonb NOT NULL DEFAULT '[]'::jsonb,
+    deleted_at  timestamptz
+);
+CREATE INDEX IF NOT EXISTS bt_sessions_recent ON bt_sessions (created_at DESC) WHERE deleted_at IS NULL;

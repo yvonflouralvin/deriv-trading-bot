@@ -10,7 +10,7 @@ import {
   type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type LineWidth, type SeriesMarker, type SeriesType,
   type Time, type UTCTimestamp,
 } from 'lightweight-charts'
-import { api, type Candle, type Timeframe, type WatchItem } from './api'
+import { api, type BtSession, type Candle, type Timeframe, type WatchItem } from './api'
 import { computeSignals, newSignalTool, SIGNAL_TOOLS, signalToolDef, signalToolLabel, type SignalInstance, type ToolSignal } from './signals'
 import { INDICATORS, indicatorDef, newIndicator, type IndicatorInstance, type IndicatorParam } from './indicators'
 import { AI_READY_EVENT, setAiContext } from './aiClient'
@@ -77,6 +77,8 @@ interface Run {
   costPts: number[]               // commission de chaque trade, en points
   balance: number; lot: number; comm: number
   ruin: number | null             // heure où le solde est tombé à zéro (backtest arrêté)
+  cfg: BtPrefs                    // réglages de lancement (enregistrés avec la séance)
+  savedId: number | null          // séance enregistrée sur le serveur
   extra: { color: { up: string; down: string }; short: string; list: ToolSignal[] }[]   // signaux affichés en plus
   nExtra: number
 }
@@ -100,6 +102,37 @@ function ParamsEditor({ defs, values, onChange }: { defs: IndicatorParam[]; valu
   )
 }
 
+/** réglages effectifs d'un backtest (outil, objectif / stop imposés, commission) à partir des préférences */
+function derive(cfg: BtPrefs) {
+  const d = signalToolDef(cfg.toolId) ?? SIGNAL_TOOLS[0]
+  const q: Record<string, number> = { ...defaults(d.id), ...(cfg.params[d.id] ?? {}) }
+  // objectif / stop imposés (points → pips de l'outil) ; 0 = ceux de la stratégie
+  const pt = pointSize(cfg.symbol), pip = pipSize(cfg.symbol)
+  const qRun: Record<string, number> = { ...q }
+  if (cfg.tpPts > 0) { qRun.tp = (cfg.tpPts * pt) / pip; qRun.figTp = 0 }
+  if (cfg.slPts > 0) { qRun.sl = (cfg.slPts * pt) / pip; qRun.figSl = 0 }
+  const comm = cfg.commPct > 0 ? cfg.commPct : autoComm(cfg.symbol)
+  const key = JSON.stringify([cfg.symbol, cfg.tf, d.id, qRun, cfg.from, cfg.to, cfg.balance, cfg.lot, comm])
+  return { d, q, qRun, pt, pip, comm, key }
+}
+
+/** bilan d'un backtest à la bougie `cur` (enregistré avec la séance) */
+function summarize(r: Run, cur: number, nX: number) {
+  const pt = pointSize(r.symbol), toPts = r.pip / pt
+  const closed = r.exits.slice(0, Math.max(0, nX)), money = r.money.slice(0, Math.max(0, nX)), costs = r.costPts.slice(0, Math.max(0, nX))
+  const wins = closed.filter((x) => x.exit!.pips > 0).length
+  const gross = closed.reduce((a, x) => a + x.exit!.pips * toPts, 0)
+  const net = gross - costs.reduce((a, b) => a + b, 0)
+  let peak = r.balance, dd = 0, bal = r.balance
+  for (const v of money) { bal += v; peak = Math.max(peak, bal); dd = Math.min(dd, bal - peak) }
+  return {
+    balance0: r.balance, balance: bal, pct: (100 * (bal - r.balance)) / r.balance, trades: closed.length, wins,
+    winRate: closed.length ? wins / closed.length : 0, grossPts: gross, netPts: net, unit: isForex(r.symbol) ? 'pips' : 'points',
+    maxDrawdown: dd, ruin: r.ruin, endTime: r.bars[cur].time, complete: cur >= r.bars.length - 1, lot: r.lot, commission: r.comm,
+    label: signalToolLabel(r.inst),
+  }
+}
+
 interface Props { symbol: string; tf: number; timeframes: Timeframe[]; chartTools: SignalInstance[]; chartIndicators: IndicatorInstance[]; onError: (e: unknown) => void }
 
 export default function Backtest(p: Props) {
@@ -121,17 +154,54 @@ export default function Backtest(p: Props) {
   const attached = useRef<{ indicators: IndicatorInstance[]; signals: SignalInstance[] }>({ indicators: [], signals: [] })
   const run = useRef<Run | null>(null)
 
-  const d = signalToolDef(bt.toolId) ?? SIGNAL_TOOLS[0]
-  const q: Record<string, number> = { ...defaults(d.id), ...(bt.params[d.id] ?? {}) }
-  // objectif / stop imposés (points → pips de l'outil) ; 0 = ceux de la stratégie
-  const pt = pointSize(bt.symbol), pip = pipSize(bt.symbol)
-  const qRun: Record<string, number> = { ...q }
-  if (bt.tpPts > 0) { qRun.tp = (bt.tpPts * pt) / pip; qRun.figTp = 0 }
-  if (bt.slPts > 0) { qRun.sl = (bt.slPts * pt) / pip; qRun.figSl = 0 }
-  const comm = bt.commPct > 0 ? bt.commPct : autoComm(bt.symbol)
-  const settingsKey = JSON.stringify([bt.symbol, bt.tf, d.id, qRun, bt.from, bt.to, bt.balance, bt.lot, comm])
+  const { d, q, qRun, pt, pip, comm, key: settingsKey } = derive(bt)
+  const [sessions, setSessions] = useState<BtSession[]>([])
+  const [saved, setSaved] = useState<{ id: number; at: string } | null>(null)
 
-  useEffect(() => { api.watchlist().then(setWatch).catch(p.onError) }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const loadSessions = () => api.btSessions().then(setSessions).catch(p.onError)
+  useEffect(() => { api.watchlist().then(setWatch).catch(p.onError); loadSessions() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** enregistre (ou met à jour) la séance en cours sur le serveur, au point où en est la lecture */
+  async function save() {
+    const r = run.current
+    if (!r) return
+    const sum = summarize(r, r.cur, r.nX)
+    const toPts = r.pip / pointSize(r.symbol)
+    const trades = r.exits.slice(0, Math.max(0, r.nX)).map((x, k) => [x.time, x.side === 'up' ? 1 : -1, x.price, x.exit!.time, x.exit!.price,
+      Math.round(x.exit!.pips * toPts * 100) / 100, Math.round(r.money[k] * 100) / 100, x.label ?? ''])
+    try {
+      if (r.savedId != null) await api.btSessionPatch(r.savedId, { summary: sum, trades })
+      else {
+        const tfName = p.timeframes.find((x) => x.tf === r.tf)?.label ?? `${r.tf}s`
+        const s = await api.btSessionCreate({ name: `${signalToolDef(r.inst.id)?.short ?? r.inst.id} · ${r.symbol} ${tfName} · ${r.cfg.from} → ${r.cfg.to}`,
+          symbol: r.symbol, tf: r.tf, tool: r.inst.id, period_from: r.cfg.from, period_to: r.cfg.to,
+          settings: { ...r.cfg, params: { [r.inst.id]: r.cfg.params[r.inst.id] ?? {} } }, summary: sum, trades })
+        r.savedId = s.id
+      }
+      setSaved({ id: r.savedId!, at: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) })
+      loadSessions()
+    } catch (e) { p.onError(e) }
+  }
+
+  // fin de la lecture : la séance est enregistrée automatiquement
+  useEffect(() => { if (phase === 'done') save() }, [phase]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function reopen(s: BtSession) {
+    const cfg: BtPrefs = { ...bt, ...(s.settings as Partial<BtPrefs>), params: { ...bt.params, ...((s.settings as Partial<BtPrefs>).params ?? {}) } }
+    set(cfg)
+    await launch(cfg, 0, s.id)
+  }
+
+  async function rename(s: BtSession) {
+    const name = window.prompt('Nom de la séance', s.name)
+    if (name == null) return
+    try { await api.btSessionPatch(s.id, { name: name.slice(0, 200) }); loadSessions() } catch (e) { p.onError(e) }
+  }
+
+  async function hide(s: BtSession) {
+    if (!window.confirm(`Retirer la séance « ${s.name} » de la liste ?`)) return
+    try { await api.btSessionHide(s.id); loadSessions() } catch (e) { p.onError(e) }
+  }
 
   // ---- graphique : bougies en haut, courbe des gains (pips nets cumulés) en bas --------------------------------
   useEffect(() => {
@@ -339,21 +409,25 @@ export default function Backtest(p: Props) {
     if (v === 0 && r && phase === 'playing') { show(r.bars.length - 1, false); chart.current?.timeScale().scrollToRealTime(); setPhase('done') }
   }
 
-  async function launch() {
-    const fromTs = Date.parse(`${bt.from}T00:00:00Z`) / 1000, toTs = Date.parse(`${bt.to}T00:00:00Z`) / 1000 + 86400
+  /** charge et lance un backtest ; `speed` force la vitesse (0 = instantané), `savedId` rattache à une séance existante */
+  async function launch(cfg: BtPrefs = bt, speed = cfg.speed, savedId: number | null = null) {
+    const { d, qRun, comm, key: settingsKey } = derive(cfg)
+    const fromTs = Date.parse(`${cfg.from}T00:00:00Z`) / 1000, toTs = Date.parse(`${cfg.to}T00:00:00Z`) / 1000 + 86400
     if (!Number.isFinite(fromTs) || !Number.isFinite(toTs) || toTs <= fromTs) { setMsg('La date de fin doit être après la date de début.'); return }
     setPhase('loading'); setMsg('Chargement des bougies…')
     try {
-      const bars = await loadRange(bt.symbol, bt.tf, fromTs - WARMUP * bt.tf, toTs, (n) => setMsg(`Chargement… ${n.toLocaleString('fr-FR')} bougies`))
+      setSaved(null)
+      const bars = await loadRange(cfg.symbol, cfg.tf, fromTs - WARMUP * cfg.tf, toTs, (n) => setMsg(`Chargement… ${n.toLocaleString('fr-FR')} bougies`))
       const start = bars.findIndex((b) => b.time >= fromTs)
       if (start < 0) {
         setPhase('idle')
         setMsg(bars.length ? `Aucune bougie dans cet intervalle : l'historique s'arrête le ${fmtDate(bars[bars.length - 1].time)}.` : 'Aucune bougie pour cet actif dans cette unité de temps.')
         return
       }
-      run.current = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true }, pip: pipSize(bt.symbol),
-                      tf: bt.tf, symbol: bt.symbol, key: settingsKey, events: [], exits: [], nE: -1, nX: -1,
-                      money: [], costPts: [], balance: bt.balance, lot: bt.lot, comm, extra: [], nExtra: -1, ruin: null }
+      run.current = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true }, pip: pipSize(cfg.symbol),
+                      tf: cfg.tf, symbol: cfg.symbol, key: settingsKey, events: [], exits: [], nE: -1, nX: -1,
+                      money: [], costPts: [], balance: cfg.balance, lot: cfg.lot, comm, extra: [], nExtra: -1, ruin: null,
+                      cfg: { ...cfg }, savedId }
       compute()
       show(start, true)
       // précision de l'axe des prix adaptée à l'actif (comme le graphique principal), après les données
@@ -363,7 +437,7 @@ export default function Backtest(p: Props) {
       const n = bars.length - start
       setMsg(`${n.toLocaleString('fr-FR')} bougies à rejouer, du ${fmtDate(bars[start].time)} au ${fmtDate(bars[bars.length - 1].time)}`
         + (start < 50 ? ` · peu d'historique avant le début (${start} bougies) : les premiers signaux peuvent manquer.` : ''))
-      if (bt.speed === 0) { show(bars.length - 1, false); chart.current?.timeScale().scrollToRealTime(); setPhase('done') } else setPhase('playing')
+      if (speed === 0) { show(bars.length - 1, false); chart.current?.timeScale().scrollToRealTime(); setPhase('done') } else setPhase('playing')
     } catch (e) {
       setPhase('idle'); setMsg(e instanceof Error ? e.message : String(e))
     }
@@ -527,7 +601,7 @@ export default function Backtest(p: Props) {
               )
             })}
           </details>
-          <button className="primary bt-go" disabled={phase === 'loading'} onClick={launch}>
+          <button className="primary bt-go" disabled={phase === 'loading'} onClick={() => launch()}>
             {phase === 'loading' ? 'Chargement…' : r ? '▶ Relancer' : '▶ Lancer le backtest'}</button>
           {stale && <p className="small warn">Réglages modifiés : relancez pour les appliquer.</p>}
           {msg && <p className="muted small">{msg}</p>}
@@ -576,6 +650,36 @@ export default function Backtest(p: Props) {
             )}
           </div>
         )}
+        <details className="tb-card bt-sessions" open>
+          <summary className="small"><strong>Séances enregistrées ({sessions.length})</strong></summary>
+          <p className="muted small">Chaque backtest est enregistré à la fin de la lecture (ou avec 💾). Rouvrir relance la séance avec les mêmes réglages.</p>
+          {sessions.length > 0 && (
+            <table className="tb-table">
+              <thead><tr><th>Séance</th><th>Solde</th><th>Trades</th><th></th></tr></thead>
+              <tbody>
+                {sessions.map((x) => {
+                  const m = x.summary as { balance0?: number; balance?: number; pct?: number; trades?: number; winRate?: number; netPts?: number; unit?: string; complete?: boolean; ruin?: number | null; endTime?: number }
+                  return (
+                    <tr key={x.id} className={snap?.r.savedId === x.id ? 'on' : undefined}
+                        title={`${(x.summary as { label?: string }).label ?? x.tool}\nEnregistrée le ${new Date(x.updated_at).toLocaleString('fr-FR')}${m.complete ? '' : `\nArrêtée au ${m.endTime ? fmtDate(m.endTime) : '?'}`}`}>
+                      <td className="bt-sname">
+                        <div>{x.name || `Séance ${x.id}`}</div>
+                        <div className="muted">{new Date(x.created_at).toLocaleDateString('fr-FR')} · n° {x.id}{m.complete ? '' : ' · partielle'}{m.ruin ? ' · compte à zéro' : ''}</div>
+                      </td>
+                      <td className={(m.pct ?? 0) >= 0 ? 'up' : 'down'}>{m.balance != null ? usd(m.balance).replace('+', '') : '—'}<div>{m.pct != null ? `${sgn(m.pct, 1)} %` : ''}</div></td>
+                      <td>{m.trades ?? 0}<div className="muted">{m.winRate != null ? pct(m.winRate) : ''}{m.netPts != null ? ` · ${sgn(m.netPts, 0)} ${m.unit ?? ''}` : ''}</div></td>
+                      <td className="bt-sact">
+                        <button className="small" title="Rouvrir : mêmes réglages, résultat recalculé" disabled={phase === 'loading'} onClick={() => reopen(x)}>↻</button>
+                        <button className="small" title="Renommer" onClick={() => rename(x)}>✎</button>
+                        <button className="small" title="Retirer de la liste" onClick={() => hide(x)}>✕</button>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          )}
+        </details>
       </aside>
 
       <main className="bt-main">
@@ -585,6 +689,7 @@ export default function Backtest(p: Props) {
           <button disabled={!r || phase === 'playing'} title="Une bougie" onClick={() => r && show(cur + 1, false)}>⏭ +1</button>
           <button disabled={!r} title="Aller à la fin" onClick={() => { if (r) { show(r.bars.length - 1, false); chart.current?.timeScale().scrollToRealTime(); setPhase('done') } }}>⏩ Fin</button>
           <button disabled={!r} title="Revenir au début" onClick={() => { if (r) { setPhase('paused'); show(r.start, true); chart.current?.timeScale().setVisibleLogicalRange({ from: r.start - 150, to: r.start + 30 }) } }}>⏮ Début</button>
+          <button disabled={!r || phase === 'loading'} title="Enregistrer la séance à ce point (elle l'est aussi automatiquement à la fin)" onClick={save}>💾 Enregistrer</button>
           <select value={bt.speed} onChange={(e) => setSpeed(Number(e.target.value))} title="Vitesse de lecture">
             {SPEEDS.map((v) => <option key={v} value={v}>×{v}</option>)}
             <option value={0}>Instantané</option>
@@ -594,7 +699,7 @@ export default function Backtest(p: Props) {
                    onChange={(e) => { setPhase('paused'); show(Number(e.target.value), false) }} title="Avancer / reculer dans l'historique" />
           )}
           <span className="muted small">
-            {r ? `${bt.symbol} · ${tfLabel(r.tf)} · ${fmtDate(T)} · ${pct(progress)}${phase === 'done' ? ' · terminé' : ''}` : 'Choisissez une stratégie et lancez le backtest.'}
+            {r ? `${r.symbol} · ${tfLabel(r.tf)} · ${fmtDate(T)} · ${pct(progress)}${phase === 'done' ? ' · terminé' : ''}${saved ? ` · séance n° ${saved.id} enregistrée à ${saved.at}` : ''}` : 'Choisissez une stratégie et lancez le backtest.'}
           </span>
         </div>
         <div className="bt-chart" ref={box} />

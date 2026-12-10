@@ -18,6 +18,13 @@ export interface SymbolInfo {
   watched: boolean
 }
 
+/** séance du backtest graphique enregistrée sur le serveur */
+export interface BtSessionIn {
+  name: string; symbol: string; tf: number; tool: string; period_from: string | null; period_to: string | null
+  settings: Record<string, unknown>; summary: Record<string, unknown>; trades: unknown[]
+}
+export interface BtSession extends Omit<BtSessionIn, 'trades'> { id: number; created_at: string; updated_at: string; trades?: unknown[] }
+
 export interface WatchItem {
   symbol: string
   display_name: string
@@ -347,6 +354,12 @@ export const api = {
     call<AiScan>('/ai/scans', { method: 'POST', body: JSON.stringify({ symbol, tf, params }) }),
   aiScans: (symbol: string, tf: number) => call<AiScan[]>(`/ai/scans?symbol=${encodeURIComponent(symbol)}&tf=${tf}`),
   aiScan: (id: number) => call<AiScan>(`/ai/scans/${id}`),
+  btSessions: () => call<BtSession[]>('/bt-sessions'),
+  btSession: (id: number) => call<BtSession>(`/bt-sessions/${id}`),
+  btSessionCreate: (b: BtSessionIn) => call<BtSession>('/bt-sessions', { method: 'POST', body: JSON.stringify(b) }),
+  btSessionPatch: (id: number, b: Partial<Pick<BtSessionIn, 'name' | 'summary' | 'trades'>>) =>
+    call<BtSession>(`/bt-sessions/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  btSessionHide: (id: number) => call(`/bt-sessions/${id}`, { method: 'DELETE' }),
   drawings: (symbol: string) => call<unknown[]>(`/drawings/${encodeURIComponent(symbol)}`),
   saveDrawings: (symbol: string, json: string) =>
     call(`/drawings/${encodeURIComponent(symbol)}`, { method: 'PUT', body: json }),
