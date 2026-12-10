@@ -357,3 +357,9 @@ input.invalid { border-color: var(--down); }
 .bt-seek { flex: 1; min-width: 160px; padding: 0; }
 .bt-chart { flex: 1; min-height: 0; }
 .bt-side .tb-table.trades td:nth-child(2) { white-space: normal; }
+.bt-attach { margin-top: 8px; }
+.bt-attach .bt-row { margin-top: 4px; align-items: center; }
+.bt-attach .bt-row select { flex: 1; }
+.bt-attach .tb-card summary { cursor: pointer; display: flex; gap: 4px; align-items: center; }
+.bt-attach .tb-card summary button { margin-left: auto; padding: 0 4px; }
+.bt-attach .tb-card summary button + button { margin-left: 0; }
