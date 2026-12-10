@@ -12,7 +12,8 @@ import {
 import { api, type Candle, type Timeframe, type WatchItem } from './api'
 import { computeSignals, SIGNAL_TOOLS, signalToolDef, signalToolLabel, type SignalInstance, type ToolSignal } from './signals'
 import { AI_READY_EVENT, setAiContext } from './aiClient'
-import { pipSize } from './instruments'
+import { DERIV_FEES, isForex, pipSize, tradeCalc, usd } from './instruments'
+import { TradeLinesPrimitive } from './tradeLines'
 import { viewUrl } from './sync'
 import NumberField from './NumberField'
 
@@ -22,11 +23,23 @@ const SPEEDS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]   // bougies par secon
 const WARMUP = 500                                           // bougies chargées avant le début (indicateurs, figures, IA)
 const MAX_BARS = 300_000
 
-interface BtPrefs { symbol: string; tf: number; toolId: string; params: Record<string, Record<string, number>>; from: string; to: string; speed: number }
+interface BtPrefs {
+  symbol: string; tf: number; toolId: string; params: Record<string, Record<string, number>>; from: string; to: string; speed: number
+  balance: number                 // solde de départ ($)
+  lot: number                     // volume de chaque trade (lots)
+  tpPts: number; slPts: number    // objectif / stop en points ; 0 = ceux de la stratégie
+  commPct: number                 // commission aller-retour en % du nominal ; 0 = valeur Deriv mesurée pour l'actif
+}
+/** commissions Multipliers mesurées sur Deriv (nov. 2026, % du nominal) ; forex par défaut 0,024 % */
+const DERIV_COMM: Record<string, number> = { R_75: 0.045, R_100: 0.057, '1HZ100V': 0.051, '1HZ75V': 0.045, frxUSDJPY: 0.031 }
+const autoComm = (s: string) => DERIV_COMM[s] ?? DERIV_FEES.commission_value
+/** 1 point = 1 pip en forex, 1,0 du prix ailleurs (indices synthétiques, crypto…) */
+const pointSize = (s: string) => (isForex(s) ? pipSize(s) : 1)
 const day = (d: Date) => d.toISOString().slice(0, 10)
 function loadPrefs(symbol: string, tf: number): BtPrefs {
   const now = Date.now()
-  const def: BtPrefs = { symbol, tf, toolId: 'rsi-bol', params: {}, from: day(new Date(now - 30 * 86400e3)), to: day(new Date(now)), speed: 20 }
+  const def: BtPrefs = { symbol, tf, toolId: 'rsi-bol', params: {}, from: day(new Date(now - 30 * 86400e3)), to: day(new Date(now)), speed: 20,
+                      balance: 1000, lot: 0.1, tpPts: 0, slPts: 0, commPct: 0 }
   try { return { ...def, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') } } catch { return def }
 }
 
@@ -56,6 +69,10 @@ interface Run {
   events: ToolSignal[]            // entrées (et repères) à partir du début, par heure d'entrée
   exits: ToolSignal[]             // trades clôturés, par heure de sortie
   nE: number; nX: number          // combien sont déjà visibles à la bougie en cours
+  money: number[]                 // résultat net en $ de chaque trade de `exits` (lot choisi, commission Deriv)
+  costPts: number[]               // commission de chaque trade, en points
+  balance: number; lot: number; comm: number
+  ruin: number | null             // heure où le solde est tombé à zéro (backtest arrêté)
 }
 
 interface Props { symbol: string; tf: number; timeframes: Timeframe[]; chartTools: SignalInstance[]; onError: (e: unknown) => void }
@@ -73,11 +90,18 @@ export default function Backtest(p: Props) {
   const equity = useRef<ISeriesApi<'Line'> | null>(null)
   const markers = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
   const lines = useRef<IPriceLine[]>([])
+  const segs = useRef<TradeLinesPrimitive | null>(null)
   const run = useRef<Run | null>(null)
 
   const d = signalToolDef(bt.toolId) ?? SIGNAL_TOOLS[0]
   const q: Record<string, number> = { ...defaults(d.id), ...(bt.params[d.id] ?? {}) }
-  const settingsKey = JSON.stringify([bt.symbol, bt.tf, d.id, q, bt.from, bt.to])
+  // objectif / stop imposés (points → pips de l'outil) ; 0 = ceux de la stratégie
+  const pt = pointSize(bt.symbol), pip = pipSize(bt.symbol)
+  const qRun: Record<string, number> = { ...q }
+  if (bt.tpPts > 0) { qRun.tp = (bt.tpPts * pt) / pip; qRun.figTp = 0 }
+  if (bt.slPts > 0) { qRun.sl = (bt.slPts * pt) / pip; qRun.figSl = 0 }
+  const comm = bt.commPct > 0 ? bt.commPct : autoComm(bt.symbol)
+  const settingsKey = JSON.stringify([bt.symbol, bt.tf, d.id, qRun, bt.from, bt.to, bt.balance, bt.lot, comm])
 
   useEffect(() => { api.watchlist().then(setWatch).catch(p.onError) }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -93,8 +117,10 @@ export default function Backtest(p: Props) {
     })
     candles.current = c.addSeries(CandlestickSeries, { upColor: '#26a69a', downColor: '#ef5350', wickUpColor: '#26a69a', wickDownColor: '#ef5350', borderVisible: false })
     markers.current = createSeriesMarkers(candles.current, [])
-    equity.current = c.addSeries(LineSeries, { color: '#f5c542', lineWidth: 2, title: 'pips nets cumulés', priceLineVisible: false,
-                                              priceFormat: { type: 'price', precision: 0, minMove: 1 } }, 1)
+    segs.current = new TradeLinesPrimitive()
+    candles.current.attachPrimitive(segs.current)
+    equity.current = c.addSeries(LineSeries, { color: '#f5c542', lineWidth: 2, title: 'solde $', priceLineVisible: false,
+                                              priceFormat: { type: 'price', precision: 2, minMove: 0.01 } }, 1)
     try { c.panes()[1]?.setHeight(130) } catch { /* ancienne version : hauteur par défaut */ }
     chart.current = c
     return () => { c.remove(); chart.current = null }
@@ -124,14 +150,16 @@ export default function Backtest(p: Props) {
       for (const x of r.exits.slice(0, nX)) {
         const up = x.side === 'up'
         m.push({ time: t(x.exit!.time), position: up ? 'aboveBar' : 'belowBar', shape: 'circle',
-                 color: x.exit!.pips > 0 ? '#26a69a' : '#ef5350', text: sgn(x.exit!.pips, 0) })
+                 color: x.exit!.pips > 0 ? '#26a69a' : '#ef5350', text: sgn((x.exit!.pips * r.pip) / pointSize(r.symbol), 0) })
       }
       markers.current?.setMarkers(m.sort((a, b) => (a.time as number) - (b.time as number)))
-      // courbe des gains : un point par sortie (le dernier si plusieurs sorties sur la même bougie)
-      const pts: { time: UTCTimestamp; value: number }[] = [{ time: t(r.bars[r.start].time), value: 0 }]
-      let cum = 0
-      for (const x of r.exits.slice(0, nX)) {
-        cum += x.exit!.pips - r.inst.params.cost
+      // lignes pointillées entrée → sortie des trades clôturés
+      segs.current?.setSegments(r.exits.slice(0, nX).map((x) => ({ t0: x.time, p0: x.price, t1: x.exit!.time, p1: x.exit!.price, win: x.exit!.pips > 0 })))
+      // évolution du solde : un point par sortie (le dernier si plusieurs sorties sur la même bougie)
+      const pts: { time: UTCTimestamp; value: number }[] = [{ time: t(r.bars[r.start].time), value: r.balance }]
+      let cum = r.balance
+      for (const [k, x] of r.exits.slice(0, nX).entries()) {
+        cum += r.money[k]
         const tt = t(Math.max(x.exit!.time, r.bars[r.start].time))
         if (pts[pts.length - 1].time === tt) pts[pts.length - 1].value = cum; else pts.push({ time: tt, value: cum })
       }
@@ -159,6 +187,22 @@ export default function Backtest(p: Props) {
     const t0 = r.bars[r.start].time
     r.events = (res?.list ?? []).filter((x) => x.time >= t0)
     r.exits = r.events.filter((x) => x.exit && !x.mark).sort((a, b) => a.exit!.time - b.exit!.time)
+    // argent : chaque trade au lot choisi, commission Deriv ; arrêt si le solde tombe à zéro
+    r.money = []; r.costPts = []; r.ruin = null
+    const pt = pointSize(r.symbol)
+    let bal = r.balance
+    for (const [k, x] of r.exits.entries()) {
+      const c = tradeCalc(r.symbol, x.price, x.exit!.price, r.lot, { ...DERIV_FEES, commission_value: r.comm })
+      const m = x.side === 'up' ? c.netBuy : c.netSell
+      r.money.push(m); bal += m
+      r.costPts.push(c.commission / Math.max(1e-12, (c.pipValue * pt) / r.pip))
+      if (bal <= 0) {
+        r.ruin = x.exit!.time
+        r.exits = r.exits.slice(0, k + 1)
+        r.events = r.events.filter((e) => e.time <= r.ruin!)
+        break
+      }
+    }
     r.nE = r.nX = -1
   }
 
@@ -209,8 +253,9 @@ export default function Backtest(p: Props) {
         setMsg(bars.length ? `Aucune bougie dans cet intervalle : l'historique s'arrête le ${fmtDate(bars[bars.length - 1].time)}.` : 'Aucune bougie pour cet actif dans cette unité de temps.')
         return
       }
-      run.current = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: q, visible: true }, pip: pipSize(bt.symbol),
-                      tf: bt.tf, symbol: bt.symbol, key: settingsKey, events: [], exits: [], nE: -1, nX: -1 }
+      run.current = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true }, pip: pipSize(bt.symbol),
+                      tf: bt.tf, symbol: bt.symbol, key: settingsKey, events: [], exits: [], nE: -1, nX: -1,
+                      money: [], costPts: [], balance: bt.balance, lot: bt.lot, comm, ruin: null }
       compute()
       show(start, true)
       // précision de l'axe des prix adaptée à l'actif (comme le graphique principal), après les données
@@ -231,18 +276,31 @@ export default function Backtest(p: Props) {
   const cur = snap?.cur ?? 0
   const closed = snap ? snap.r.exits.slice(0, Math.max(0, snap.nX)) : []
   const shown = snap ? snap.r.events.slice(0, Math.max(0, snap.nE)).filter((x) => !x.mark) : []
-  const cost = r?.inst.params.cost ?? q.cost ?? 0
+  // résultats en points (pips en forex), commission Deriv réelle convertie en points
+  const unit = isForex(r?.symbol ?? bt.symbol) ? 'pips' : 'points'
+  const toPts = (r?.pip ?? pip) / pt
+  const costs = snap ? snap.r.costPts.slice(0, Math.max(0, snap.nX)) : []
+  const cost = costs.length ? costs.reduce((a, b) => a + b, 0) / costs.length : 0
   const wins = closed.filter((x) => x.exit!.pips > 0).length
-  const gross = closed.reduce((s, x) => s + x.exit!.pips, 0)
-  const net = gross - cost * closed.length
+  const gross = closed.reduce((s, x) => s + x.exit!.pips * toPts, 0)
+  const net = gross - costs.reduce((a, b) => a + b, 0)
   let peak = 0, dd = 0, cum = 0
-  for (const x of closed) { cum += x.exit!.pips - cost; peak = Math.max(peak, cum); dd = Math.min(dd, cum - peak) }
+  for (const [k, x] of closed.entries()) { cum += x.exit!.pips * toPts - costs[k]; peak = Math.max(peak, cum); dd = Math.min(dd, cum - peak) }
   const wr = closed.length ? wins / closed.length : 0
   const margin = closed.length ? 1.96 * Math.sqrt((wr * (1 - wr)) / closed.length) : 0
-  const ip = r?.inst.params ?? q
-  const be = ip.tp > 0 && ip.sl > 0 && !ip.figTp && !ip.figSl ? { gross: ip.sl / (ip.tp + ip.sl), net: (ip.sl + cost) / (ip.tp + ip.sl) } : null
+  const money = snap ? snap.r.money.slice(0, Math.max(0, snap.nX)) : []
+  const bal0 = r?.balance ?? bt.balance
+  const bal = bal0 + money.reduce((a, b) => a + b, 0)
+  let mPeak = bal0, mDd = 0, mCum = bal0
+  for (const v of money) { mCum += v; mPeak = Math.max(mPeak, mCum); mDd = Math.min(mDd, mCum - mPeak) }
+  const ip = r?.inst.params ?? qRun
+  const be = ip.tp > 0 && ip.sl > 0 && !ip.figTp && !ip.figSl ? { gross: ip.sl / (ip.tp + ip.sl), net: (ip.sl * toPts + cost) / ((ip.tp + ip.sl) * toPts) } : null
   const T = r ? r.bars[cur].time : 0
-  const openNow = r ? shown.filter((x) => !x.exit || x.exit.time > T).filter((x) => x.tp != null || x.sl != null).length : 0
+  const openList = r ? shown.filter((x) => !x.exit || x.exit.time > T).filter((x) => x.tp != null || x.sl != null) : []
+  const openNow = openList.length
+  // résultat latent des trades en cours, au prix de clôture de la bougie affichée
+  const latent = r ? openList.reduce((s, x) => { const c = tradeCalc(r.symbol, x.price, r.bars[cur].close, r.lot, { ...DERIV_FEES, commission_value: r.comm }); return s + (x.side === 'up' ? c.netBuy : c.netSell) }, 0) : 0
+  const marginNeed = tradeCalc(bt.symbol, r ? r.bars[cur].close : 1, r ? r.bars[cur].close : 1, bt.lot).margin
   const progress = r ? (cur - r.start) / Math.max(1, r.bars.length - 1 - r.start) : 0
   const stale = r != null && r.key !== settingsKey
   const tfLabel = (tf: number) => p.timeframes.find((x) => x.tf === tf)?.label ?? `${tf}s`
@@ -275,6 +333,18 @@ export default function Backtest(p: Props) {
             <label><span>Du</span><input type="date" value={bt.from} onChange={(e) => set({ from: e.target.value })} /></label>
             <label><span>Au (inclus)</span><input type="date" value={bt.to} onChange={(e) => set({ to: e.target.value })} /></label>
           </div>
+          <div className="bt-row">
+            <label><span>Solde de départ ($)</span><NumberField min={1} max={10_000_000} step={1} value={bt.balance} onChange={(v) => { if (v != null) set({ balance: v }) }} /></label>
+            <label><span>Lot par trade</span><NumberField min={0.001} max={1000} step={0.01} value={bt.lot} onChange={(v) => { if (v != null) set({ lot: v }) }} /></label>
+          </div>
+          <div className="bt-row">
+            <label><span>Objectif (points, 0 = stratégie)</span><NumberField min={0} max={1_000_000} step={1} value={bt.tpPts} onChange={(v) => { if (v != null) set({ tpPts: v }) }} /></label>
+            <label><span>Stop (points, 0 = stratégie)</span><NumberField min={0} max={1_000_000} step={1} value={bt.slPts} onChange={(v) => { if (v != null) set({ slPts: v }) }} /></label>
+          </div>
+          <label><span>Commission aller-retour (% du nominal, 0 = Deriv pour cet actif : {autoComm(bt.symbol).toLocaleString('fr-FR')} %)</span>
+            <NumberField min={0} max={5} step={0.001} value={bt.commPct} onChange={(v) => { if (v != null) set({ commPct: v }) }} /></label>
+          <p className="muted small">1 point = {isForex(bt.symbol) ? `1 pip (${pt})` : '1,0 du prix'} sur cet actif.
+            Marge d'un trade : ≈ {usd(marginNeed).replace('+', '')} (levier 100) ; commission de {comm.toLocaleString('fr-FR')} % incluse dans le solde.</p>
           <label><span>Stratégie (outil de signaux)</span>
             <select value={d.id} onChange={(e) => set({ toolId: e.target.value })}>
               {SIGNAL_TOOLS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
@@ -318,14 +388,20 @@ export default function Backtest(p: Props) {
             <strong className="small">Bilan au {fmtDate(T)}</strong>
             <table className="tb-table bt-stats">
               <tbody>
+                <tr><td>Solde de départ</td><td>{usd(bal0).replace('+', '')}</td></tr>
+                <tr><td><strong>Solde (trades clôturés)</strong></td><td className={bal >= bal0 ? 'up' : 'down'}><strong>{usd(bal).replace('+', '')}</strong> ({sgn((100 * (bal - bal0)) / bal0, 1)} %)</td></tr>
+                {openNow > 0 && <tr><td>Avec le trade en cours (latent)</td><td className={latent >= 0 ? 'up' : 'down'}>{usd(bal + latent).replace('+', '')} ({usd(latent)})</td></tr>}
+                <tr><td>Pire repli du solde</td><td className="down">{usd(mDd)}</td></tr>
+                {r?.ruin != null && <tr><td colSpan={2} className="down">Compte à zéro le {fmtDate(r.ruin)} : backtest arrêté.</td></tr>}
                 <tr><td>Signaux</td><td>{shown.length}</td></tr>
                 <tr><td>Trades clôturés</td><td>{closed.length}{openNow ? ` (+${openNow} en cours)` : ''}</td></tr>
                 <tr><td>Gagnants</td><td>{closed.length ? `${pct(wr)} ± ${pct(margin)}` : '—'}</td></tr>
                 {be && <tr><td>Rentable au-dessus de</td><td>{pct(be.gross)} brut · {pct(be.net)} avec frais</td></tr>}
-                <tr><td>Résultat brut</td><td className={gross >= 0 ? 'up' : 'down'}>{sgn(gross, 0)} pips</td></tr>
-                <tr><td>Résultat net (frais {cost} pips/trade)</td><td className={net >= 0 ? 'up' : 'down'}>{sgn(net, 0)} pips</td></tr>
-                {closed.length > 0 && <tr><td>Net par trade</td><td className={net >= 0 ? 'up' : 'down'}>{sgn(net / closed.length, 2)} pips</td></tr>}
-                <tr><td>Pire repli (net)</td><td className="down">{sgn(dd, 0)} pips</td></tr>
+                <tr><td>Lot · objectif · stop</td><td>{r?.lot ?? bt.lot} lot · {ip.tp > 0 ? `${sgn(ip.tp * toPts, 0).replace('+', '')} ${unit}` : ip.figTp ? 'figure' : '—'} · {ip.sl > 0 ? `${sgn(ip.sl * toPts, 0).replace('+', '')} ${unit}` : ip.figSl ? 'figure' : '—'}</td></tr>
+                <tr><td>Résultat brut</td><td className={gross >= 0 ? 'up' : 'down'}>{sgn(gross, 0)} {unit}</td></tr>
+                <tr><td>Résultat net (commission ≈ {sgn(cost, 1).replace('+', '')} {unit}/trade)</td><td className={net >= 0 ? 'up' : 'down'}>{sgn(net, 0)} {unit}</td></tr>
+                {closed.length > 0 && <tr><td>Net par trade</td><td className={net >= 0 ? 'up' : 'down'}>{sgn(net / closed.length, 2)} {unit}</td></tr>}
+                <tr><td>Pire repli (net)</td><td className="down">{sgn(dd, 0)} {unit}</td></tr>
               </tbody>
             </table>
             <p className="muted small">
@@ -342,7 +418,7 @@ export default function Backtest(p: Props) {
                       <td>{fmtDate(x.time)}</td>
                       <td className={x.side === 'up' ? 'up' : 'down'}>{x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted"> · {x.label}</span> : null}</td>
                       <td>{fmtPx(x.price)}</td>
-                      <td className={x.exit!.pips > 0 ? 'up' : 'down'}>{x.exit!.kind === 'tp' ? 'objectif' : 'stop'} {sgn(x.exit!.pips, 0)}</td>
+                      <td className={x.exit!.pips > 0 ? 'up' : 'down'}>{x.exit!.kind === 'tp' ? 'objectif' : 'stop'} {sgn(x.exit!.pips * toPts, 0)}</td>
                     </tr>
                   ))}
                 </tbody>
