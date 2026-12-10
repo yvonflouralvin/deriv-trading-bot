@@ -7,6 +7,7 @@ import { api, type Timeframe, type CommissionMode, type OrderType, type SimAccou
 import NewsTab from './News'
 import type { NewsPrefs } from './api'
 import NumberField from './NumberField'
+import SuppressorsEditor from './SuppressorsEditor'
 import type { ChartHandle } from './Chart'
 import { drawingTfs } from './drawingVis'
 import { INDICATORS, aiParamsOf, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
@@ -297,6 +298,7 @@ function SignalsTab(p: Props) {
                   ))}
                 </div>
                 <TfPicker value={s.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(s.uid, { tfs: v ?? undefined })} />
+                {exits && <SuppressorsEditor value={s.suppressors} onChange={(v) => upd(s.uid, { suppressors: v })} />}
                 {s.id === 'rsi-bol' && (() => {
                   const rsiUid = `sig-${s.uid}-rsi`, bbUid = `sig-${s.uid}-bb`
                   const has = p.indicators.some((i) => i.uid === rsiUid || i.uid === bbUid)
@@ -324,6 +326,12 @@ function SignalsTab(p: Props) {
                           <tr><td>Résultat brut</td><td className={r.stats.grossPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.grossPips)} pips</td></tr>
                           <tr><td>Résultat net (frais {q.cost} pips/trade)</td><td className={r.stats.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.netPips)} pips</td></tr>
                           {r.stats.trades > 0 && <tr><td>Net par trade</td><td className={r.stats.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.netPips / r.stats.trades, 2)} pips</td></tr>}
+                          {r.stats.blocked.signals > 0 && <>
+                            <tr className="supp-row"><td colSpan={2}><strong>⛔ Trades non pris (suppresseurs) : {r.stats.blocked.signals}</strong></td></tr>
+                            <tr className="supp-row"><td>Clôturés (simulés)</td><td>{r.stats.blocked.trades} · {r.stats.blocked.trades ? Math.round((100 * r.stats.blocked.wins) / r.stats.blocked.trades) : 0} % gagnants</td></tr>
+                            <tr className="supp-row"><td>Ce qu'ils auraient donné (net)</td><td className={r.stats.blocked.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.blocked.netPips)} pips
+                              <span className="muted small"> → {r.stats.blocked.netPips > 0 ? 'manqué' : 'évité'}</span></td></tr>
+                          </>}
                         </tbody>
                       </table>
                     ) : <p className="muted small">{r.stats.signals} signaux. Pas d'objectif ni de stop : aucune sortie simulée.</p>}
@@ -333,9 +341,9 @@ function SignalsTab(p: Props) {
                         <thead><tr><th>Bougie</th><th>Sens</th><th>Entrée</th><th>Sortie</th></tr></thead>
                         <tbody>
                           {r.list.slice(-12).reverse().map((x) => (
-                            <tr key={`${x.time}-${x.mark ? 'r' : 's'}-${x.side}`} title={x.detail}>
+                            <tr key={`${x.time}-${x.mark ? 'r' : 's'}-${x.side}`} title={x.blocked ? `NON PRIS — ${x.blocked}\n${x.detail}` : x.detail}>
                               <td>{fmtDate(x.time)}</td>
-                              <td className={x.side === 'up' ? 'up' : 'down'}>{x.mark ? (x.side === 'up' ? '🎯 sens recherché ▲' : '🎯 sens recherché ▼') : x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted small"> · {x.label}</span> : null}</td>
+                              <td className={x.blocked ? 'muted' : x.side === 'up' ? 'up' : 'down'}>{x.blocked ? '⛔ ' : ''}{x.mark ? (x.side === 'up' ? '🎯 sens recherché ▲' : '🎯 sens recherché ▼') : x.side === 'up' ? '▲ achat' : '▼ vente'}{x.label ? <span className="muted small"> · {x.label}</span> : null}</td>
                               <td>{fmtPx(x.price)}</td>
                               <td className={x.exit ? (x.exit.pips > 0 ? 'up' : 'down') : 'muted'}>
                                 {x.exit ? `${x.exit.kind === 'tp' ? 'objectif' : 'stop'} ${sgn(x.exit.pips, 0)} pips` : x.open ? 'en cours' : '—'}</td>

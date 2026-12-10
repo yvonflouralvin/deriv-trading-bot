@@ -369,3 +369,15 @@ input.invalid { border-color: var(--down); }
 .bt-sessions .bt-sact { white-space: nowrap; }
 .bt-sessions .bt-sact button { padding: 0 3px; }
 .bt-sessions tr.on td { background: rgba(41, 98, 255, 0.15); }
+.supp { margin-top: 6px; border-top: 1px dashed #2a2e39; padding-top: 4px; }
+.supp { min-width: 0; max-width: 100%; }
+.supp .tb-item .grow { white-space: normal; min-width: 0; overflow-wrap: anywhere; }
+.supp-cond { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 3px 0; font-size: 11px; min-width: 0; }
+.supp-cond > span { min-width: 92px; color: #9598a1; }
+.supp-cond select { flex: 1 1 120px; min-width: 0; max-width: 100%; }
+.supp-cond input { width: 64px; }
+.supp-row td { color: #9598a1; }
+.bt-blocked { margin: 8px 0; padding-top: 6px; border-top: 1px dashed #2a2e39; }
+.bt-why { white-space: normal !important; }
+.bt-why div { font-size: 10px; }
+.supp .tb-row select { flex: 1; min-width: 0; }

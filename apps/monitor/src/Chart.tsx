@@ -733,6 +733,12 @@ export default function Chart(p: Props) {
           m.push({ time: t(x.time), position: up ? 'belowBar' : 'aboveBar', shape: 'square', color: up ? d.color.up : d.color.down, text: x.label ?? '' })
           continue
         }
+        if (x.blocked) {                              // non pris (suppresseur) : gris, résultat entre parenthèses
+          m.push({ time: t(x.time), position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown', color: '#787b86', text: `⛔ ${x.label ?? d.short}`, size: 0.8 })
+          if (x.exit) m.push({ time: t(x.exit.time), position: up ? 'aboveBar' : 'belowBar', shape: 'circle', color: '#787b86', size: 0.6,
+                               text: `(${x.exit.pips > 0 ? '+' : ''}${x.exit.pips.toFixed(0)})` })
+          continue
+        }
         m.push({ time: t(x.time), position: up ? 'belowBar' : 'aboveBar', shape: up ? 'arrowUp' : 'arrowDown',
                  color: up ? d.color.up : d.color.down, text: x.label ?? d.short })
         if (x.exit) {
@@ -741,7 +747,7 @@ export default function Chart(p: Props) {
         }
       }
     }
-    const key = `${view.current.symbol}|${tf}|${JSON.stringify(L.signalTools)}|` + results.map((r) => `${r.uid}:${r.bars}:${r.list.length}:${r.stats.trades}:${r.stats.open}:${r.list[r.list.length - 1]?.time ?? 0}`).join(',')
+    const key = `${view.current.symbol}|${tf}|${JSON.stringify(L.signalTools)}|` + results.map((r) => `${r.uid}:${r.bars}:${r.list.length}:${r.stats.trades}:${r.stats.open}:${r.stats.blocked.trades}:${r.list[r.list.length - 1]?.time ?? 0}`).join(',')
     if (key !== signalsKey.current) { signalsKey.current = key; L.onToolSignals?.(results) }
     if (L.overlay && L.overlay.symbol === view.current.symbol && L.overlay.tf === tf) {
       for (const bt of L.overlay.trades) {
