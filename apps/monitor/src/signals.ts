@@ -514,3 +514,28 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
   st.signals = list.filter((x) => !x.mark && !x.blocked).length
   return { uid: s.uid, label: signalToolLabel(s), tf, bars: closed.length, list, stats: st }
 }
+
+/**
+ * Résultat d'un outil tel qu'on le connaissait à l'heure T (bougie T comprise, clôturée) : sert à la relecture du
+ * backtest, où l'outil est calculé une fois sur toute la période (il est causal, test « préfixe ») puis coupé.
+ */
+export function signalsAt(r: SignalResult, T: number, cost: number): SignalResult {
+  const list: ToolSignal[] = []
+  const st: SignalStats = { signals: 0, trades: 0, wins: 0, losses: 0, open: 0, grossPips: 0, netPips: 0,
+                            blocked: { signals: 0, trades: 0, wins: 0, grossPips: 0, netPips: 0 } }
+  for (const x of r.list) {
+    if (x.time > T) continue
+    const y: ToolSignal = x.exit && x.exit.time > T ? { ...x, exit: undefined, open: x.tp != null || x.sl != null } : x
+    list.push(y)
+    if (y.mark) continue
+    if (y.blocked) {
+      st.blocked.signals++
+      if (y.exit) { st.blocked.trades++; if (y.exit.pips > 0) st.blocked.wins++; st.blocked.grossPips += y.exit.pips; st.blocked.netPips += y.exit.pips - cost }
+      continue
+    }
+    st.signals++
+    if (y.exit) { st.trades++; if (y.exit.pips > 0) st.wins++; else st.losses++; st.grossPips += y.exit.pips; st.netPips += y.exit.pips - cost }
+    else if (y.open) st.open++
+  }
+  return { ...r, list, stats: st }
+}
