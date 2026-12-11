@@ -12,14 +12,16 @@ export interface MoneyRule { uid: string; kind: MoneyKind; on: boolean; params: 
 
 export interface MoneyDef { kind: MoneyKind; name: string; description: string; params: IndicatorParam[] }
 export const MONEY_DEFS: MoneyDef[] = [
-  { kind: 'trades', name: 'Trades par jour', description: 'Au plus N trades pris par jour.',
+  { kind: 'trades', name: 'Trades par jour', description: 'Au plus N trades pris par jour (hedging : N cycles démarrés par jour).',
     params: [{ key: 'max', label: 'Trades maximum par jour', default: 3, min: 1, max: 500, step: 1 }] },
   { kind: 'hours', name: 'Tranche horaire', description: 'On ne prend un trade que si le signal tombe (clôture de sa bougie) dans la tranche. '
-      + 'Heure UTC, comme le graphique. Si le début est après la fin, la tranche passe minuit.',
+      + 'Heure UTC, comme le graphique. Si le début est après la fin, la tranche passe minuit. '
+      + 'Hedging : seul le démarrage du cycle doit être dans la tranche ; un cycle commencé va jusqu’au bout.',
     params: [{ key: 'deb', label: 'Début (minutes)', default: 7 * 60, min: 0, max: 1439, step: 15 },
              { key: 'fin', label: 'Fin (minutes)', default: 17 * 60, min: 0, max: 1440, step: 15 }] },
   { kind: 'loss', name: 'Perte max du jour', description: 'Dès que la perte du jour (trades fermés, commission comprise) atteint la limite, '
-      + 'plus de trade jusqu’au lendemain. En % : par rapport au solde du début de la journée.',
+      + 'plus de trade jusqu’au lendemain. En % : par rapport au solde du début de la journée. '
+      + 'Hedging : compte les trades des cycles fermés ; solde, lot et commission sont ceux de l’outil.',
     params: [{ key: 'mode', label: 'Unité', default: 0, min: 0, max: 1, step: 1, options: ['points', '% du solde'] },
              { key: 'value', label: 'Perte maximum', default: 50, min: 0.01, max: 1e6, step: 1 },
              { key: 'solde', label: 'Solde de départ ($, pour le %)', default: 1000, min: 1, max: 1e9, step: 100 },
@@ -45,13 +47,14 @@ export function moneyLabel(r: MoneyRule): string {
 }
 
 /** trade pris, tel que vu par le money management */
-interface Taken { at: number; price: number; side: 'up' | 'down'; lot: number; exit?: { time: number; price: number; pips: number } }
+interface Taken { at: number; price: number; side: 'up' | 'down'; lot: number; group?: number; exit?: { time: number; price: number; pips: number } }
 
 /**
  * Contrôle des règles pour un outil. `check(barTime, closeTime)` : raison du refus ou null ; `take(...)` : enregistre
- * un trade pris. Les trades doivent arriver dans l'ordre de leurs entrées.
+ * un trade pris. Les trades doivent arriver dans l'ordre de leurs entrées. `unit = 'cycle'` (hedging) : la limite
+ * « par jour » compte les cycles démarrés (un cycle = les trades d'un même `group`), pas les trades.
  */
-export function moneyGate(rules: MoneyRule[] | undefined, symbol: string, cost: number) {
+export function moneyGate(rules: MoneyRule[] | undefined, symbol: string, cost: number, unit: 'trade' | 'cycle' = 'trade') {
   const on = (rules ?? []).filter((r) => r.on)
   if (!on.length) return null
   const pip = pipSize(symbol), pt = isForex(symbol) ? pip : 1
@@ -71,8 +74,9 @@ export function moneyGate(rules: MoneyRule[] | undefined, symbol: string, cost: 
           const inside = p.deb <= p.fin ? m >= p.deb && m < p.fin : m >= p.deb || m < p.fin
           if (!inside) return `Money management : hors de la tranche ${hhmm(p.deb)}–${hhmm(p.fin)} (UTC)`
         } else if (r.kind === 'trades') {
-          const n = taken.filter((x) => x.at >= d0).length
-          if (n >= p.max) return `Money management : ${n} trade${n > 1 ? 's' : ''} déjà pris aujourd'hui (max ${p.max})`
+          const today = taken.filter((x) => x.at >= d0)
+          const n = unit === 'cycle' ? new Set(today.map((x) => x.group)).size : today.length
+          if (n >= p.max) return `Money management : ${n} ${unit}${n > 1 ? 's' : ''} déjà ${unit === 'cycle' ? 'démarré' : 'pris'}${n > 1 ? 's' : ''} aujourd'hui (max ${p.max})`
         } else {
           // fermetures connues à la clôture de la bougie du signal
           const known = taken.filter((x) => x.exit && x.exit.time <= barTime)
@@ -90,8 +94,8 @@ export function moneyGate(rules: MoneyRule[] | undefined, symbol: string, cost: 
       }
       return null
     },
-    take(at: number, x: { price: number; side: 'up' | 'down'; lot?: number; exit?: { time: number; price: number; pips: number } }) {
-      taken.push({ at, price: x.price, side: x.side, lot: x.lot ?? 1, exit: x.exit })
+    take(at: number, x: { price: number; side: 'up' | 'down'; lot?: number; exit?: { time: number; price: number; pips: number } }, group?: number) {
+      taken.push({ at, price: x.price, side: x.side, lot: x.lot ?? 1, group, exit: x.exit })
     },
   }
 }

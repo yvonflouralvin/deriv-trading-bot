@@ -534,12 +534,10 @@ export default function Backtest(p: Props) {
             <summary className="small">Suppresseurs de biais ({bt.suppressors.filter((x) => x.on).length})</summary>
             <SuppressorsEditor value={bt.suppressors} onChange={(v) => set({ suppressors: v })} />
           </details>
-          {!d.simulate && (
-            <details className="bt-attach" open={(bt.money ?? []).length > 0}>
-              <summary className="small">Money management ({(bt.money ?? []).filter((x) => x.on).length})</summary>
-              <MoneyEditor value={bt.money} onChange={(v) => set({ money: v })} account />
-            </details>
-          )}
+          <details className="bt-attach" open={(bt.money ?? []).length > 0}>
+            <summary className="small">Money management ({(bt.money ?? []).filter((x) => x.on).length})</summary>
+            <MoneyEditor value={bt.money} onChange={(v) => set({ money: v })} account />
+          </details>
           <p className="muted small">
             Le graphique de droite est le graphique réel, en relecture : objets de dessin, indicateurs, outils de signaux, zones,
             projections, tendances et news y sont disponibles (barre de gauche et 🧰 boîte à outils). Rien de ce qui suit la bougie
