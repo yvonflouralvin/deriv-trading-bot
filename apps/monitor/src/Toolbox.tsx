@@ -9,6 +9,7 @@ import type { NewsPrefs } from './api'
 import NumberField from './NumberField'
 import SuppressorsEditor from './SuppressorsEditor'
 import MoneyEditor from './MoneyEditor'
+import LossOptEditor from './LossOptEditor'
 import type { ChartHandle } from './Chart'
 import { drawingTfs } from './drawingVis'
 import { INDICATORS, aiParamsOf, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
@@ -302,6 +303,7 @@ function SignalsTab(p: Props) {
                 <TfPicker value={s.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(s.uid, { tfs: v ?? undefined })} />
                 {exits && <SuppressorsEditor value={s.suppressors} onChange={(v) => upd(s.uid, { suppressors: v })} />}
                 {exits && <MoneyEditor value={s.money} onChange={(v) => upd(s.uid, { money: v })} />}
+                {exits && !d.simulate && <LossOptEditor value={s.lossOpt} onChange={(v) => upd(s.uid, { lossOpt: v })} />}
                 {s.id === 'rsi-bol' && (() => {
                   const rsiUid = `sig-${s.uid}-rsi`, bbUid = `sig-${s.uid}-bb`
                   const has = p.indicators.some((i) => i.uid === rsiUid || i.uid === bbUid)

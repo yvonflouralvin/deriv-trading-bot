@@ -5,6 +5,7 @@
 
 import { suppressorCheck, type Suppressor } from './suppressors'
 import { moneyGate, type MoneyRule } from './moneyManagement'
+import { lossOptHedges, type LossOpt } from './lossOpt'
 import type { Candle } from './api'
 import { aiModelName, aiParamDefs, aiParamsOf, aiServerParamDefs, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
 import { aiContext, aiResult, aiServerSeries, closedCandles } from './aiClient'
@@ -23,6 +24,7 @@ export interface ToolSignal {
   sl?: number
   mark?: boolean                // repère seulement (ex. signal de l'UT supérieure recherché) : ni trade ni bilan
   lot?: number                  // multiplicateur du lot de base (hedging) ; absent = 1
+  of?: number                   // hedge de loss optimisation : heure (time) du trade principal couvert
   blocked?: string              // trade NON pris : bloqué par un suppresseur de biais ou le money management (raison) ; résultat simulé à part
 }
 
@@ -63,6 +65,7 @@ export interface SignalInstance {
   tfs?: number[]                // unités de temps où l'outil est affiché ; absent = toutes
   suppressors?: Suppressor[]    // suppresseurs de biais : conditions où le trade n'est pas pris
   money?: MoneyRule[]           // money management : limites par jour (trades, tranche horaire, perte)
+  lossOpt?: LossOpt             // loss optimisation : hedges partiels quand le trade part en perte
 }
 
 const fr = (v: number, d: number) => v.toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d })
@@ -616,6 +619,7 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
                             blocked: { signals: 0, trades: 0, wins: 0, grossPips: 0, netPips: 0 } }
   const check = suppressorCheck(s.suppressors, closed)
   const gate = exits ? moneyGate(s.money, aiContext().symbol, q.cost) : null
+  const lo = s.lossOpt?.on && s.lossOpt.dist > 0 && s.lossOpt.pct > 0 ? s.lossOpt : null
   let busyUntil = -1, busyBlocked = -1          // « un trade à la fois » : aussi entre trades non pris (sinon ils se chevauchent)
   for (const r of raw) {
     if (r.mark) {                                   // repère : affiché, sans trade
@@ -649,32 +653,39 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
           break
         }
       }
+      // loss optimisation : hedges partiels pendant la vie du trade (ses propres sorties ne changent pas)
+      const hedges = lo ? lossOptHedges(bars, r.i, sig, lo, pip, sig.exit ? j : -1) : []
+      for (const h of hedges) if (sig.blocked) h.blocked = sig.blocked
       if (sig.blocked) {                            // non pris : résultat compté à part, la place reste libre
         st.blocked.signals++
-        if (sig.exit) {
+        for (const t of [sig, ...hedges]) {
+          if (!t.exit) continue
+          const w = t.lot ?? 1
           st.blocked.trades++
-          if (sig.exit.pips > 0) st.blocked.wins++
-          st.blocked.grossPips += sig.exit.pips
-          st.blocked.netPips += sig.exit.pips - q.cost
-          busyBlocked = j
-        } else { sig.open = true; busyBlocked = Infinity }
-      } else if (sig.exit) {
-        gate?.take(x.time + tf, sig)
-        st.trades++
-        if (sig.exit.pips > 0) st.wins++; else st.losses++
-        st.grossPips += sig.exit.pips
-        st.netPips += sig.exit.pips - q.cost
-        busyUntil = j
+          if (t.exit.pips > 0) st.blocked.wins++
+          st.blocked.grossPips += t.exit.pips * w
+          st.blocked.netPips += (t.exit.pips - q.cost) * w
+        }
+        if (sig.exit) busyBlocked = j; else { sig.open = true; busyBlocked = Infinity }
       } else {
-        gate?.take(x.time + tf, sig)
-        sig.open = true; st.open++
-        busyUntil = Infinity
+        for (const t of [sig, ...hedges]) {
+          gate?.take(x.time + tf, t, x.time)
+          if (!t.exit) { st.open++; continue }
+          const w = t.lot ?? 1
+          st.trades++
+          if (t.exit.pips > 0) st.wins++; else st.losses++
+          st.grossPips += t.exit.pips * w
+          st.netPips += (t.exit.pips - q.cost) * w
+        }
+        if (sig.exit) busyUntil = j; else { sig.open = true; busyUntil = Infinity }
       }
+      list.push(...hedges)
     }
     else if (sig.blocked) st.blocked.signals++
     list.push(sig)
   }
-  st.signals = list.filter((x) => !x.mark && !x.blocked).length
+  list.sort((a, c) => a.time - c.time)
+  st.signals = list.filter((x) => !x.mark && !x.blocked && x.of == null).length
   return { uid: s.uid, label: signalToolLabel(s), tf, bars: closed.length, list, stats: st }
 }
 
@@ -696,7 +707,7 @@ export function signalsAt(r: SignalResult, T: number, cost: number): SignalResul
       if (y.exit) { st.blocked.trades++; if (y.exit.pips > 0) st.blocked.wins++; st.blocked.grossPips += y.exit.pips; st.blocked.netPips += y.exit.pips - cost }
       continue
     }
-    st.signals++
+    if (y.of == null) st.signals++
     if (y.exit) { const w = y.lot ?? 1; st.trades++; if (y.exit.pips > 0) st.wins++; else st.losses++; st.grossPips += y.exit.pips * w; st.netPips += (y.exit.pips - cost) * w }
     else if (y.open) st.open++
   }
