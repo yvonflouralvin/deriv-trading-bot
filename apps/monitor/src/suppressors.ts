@@ -30,7 +30,7 @@ export interface Suppressor {
 }
 
 /** indicateurs proposés : causaux uniquement (pas de lignes de tendance ni de figures tracées après coup) */
-export const SUPP_INDICATORS = ['rsi', 'sma', 'ema', 'bb', 'donchian', 'macd', 'stoch', 'cci', 'roc', 'atr', 'ia', 'ia_mtf']
+export const SUPP_INDICATORS = ['move', 'rsi', 'sma', 'ema', 'bb', 'donchian', 'macd', 'stoch', 'cci', 'roc', 'atr', 'ia', 'ia_mtf']
 
 const NONE: SuppCond = { op: 0, a: 0, b: 0 }
 export function newSuppressor(id: string): Suppressor {
@@ -40,6 +40,8 @@ export function newSuppressor(id: string): Suppressor {
   // valeurs de départ parlantes : RSI suracheté / survendu, IA probabilité de hausse
   if (id === 'rsi') { s.noBuy = { op: 1, a: 70, b: 0 }; s.noSell = { op: 2, a: 30, b: 0 } }
   else if (id === 'ia' || id === 'ia_mtf') { s.noBuy = { op: 2, a: 45, b: 0 }; s.noSell = { op: 1, a: 55, b: 0 } }
+  // mouvement déjà fait : pas d'achat si le prix a déjà monté de 2 ATR, pas de vente s'il a déjà baissé de 2 ATR
+  else if (id === 'move') { s.noBuy = { op: 1, a: 2, b: 0 }; s.noSell = { op: 2, a: -2, b: 0 } }
   else if (['sma', 'ema'].includes(id)) { s.noBuy = { op: 6, a: 0, b: 0 }; s.noSell = { op: 5, a: 0, b: 0 } }
   return s
 }
