@@ -40,7 +40,7 @@ export interface ChartHandle {
   /** UT (secondes) où l'objet est affiché ; null = toutes */
   setDrawingTfs: (id: string, tfs: number[] | null) => void
   /** relecture (backtest) : afficher l'historique jusqu'à la bougie `cur` de la source */
-  replayTo?: (cur: number) => void
+  replayTo?: (cur: number, full?: boolean) => void
   /** relecture : cadrer le graphique sur une période */
   showRange?: (from: number, to: number) => void
 }
@@ -49,7 +49,6 @@ export interface ChartHandle {
 export interface ReplayDecor {
   markers: SeriesMarker<Time>[]
   segments: TradeSegment[]
-  equity: { time: number; value: number }[]
   lines: { price: number; color: string; title: string; dotted?: boolean }[]
 }
 /** source de la relecture : toutes les bougies chargées, la bougie affichée et le décor du backtest */
@@ -60,6 +59,8 @@ export interface ReplaySource {
   bars: Candle[]
   cur: number                      // dernière bougie affichée (-1 = rien)
   decor: (T: number) => ReplayDecor
+  /** courbes du compte, une valeur par bougie à partir de `start` : capital (solde + latent) et solde réalisé */
+  curve?: { start: number; capital: number[]; balance: number[] }
 }
 
 interface Props {
@@ -136,7 +137,8 @@ export default function Chart(p: Props) {
   const replaySigs = useRef<Map<string, SignalResult | null>>(new Map())   // relecture : outils calculés une fois sur toute la période
   const replayLines = useRef<IPriceLine[]>([])
   const segs = useRef<TradeLinesPrimitive | null>(null)
-  const equity = useRef<ISeriesApi<'Line'> | null>(null)
+  const equity = useRef<ISeriesApi<'Line'> | null>(null)       // capital (solde + latent), bougie par bougie
+  const realized = useRef<ISeriesApi<'Line'> | null>(null)     // solde réalisé (trades clôturés)
   const replayTimer = useRef<number | undefined>(undefined)
   const latest = useRef(p)
   latest.current = p
@@ -202,7 +204,7 @@ export default function Chart(p: Props) {
           void _old
           dm.update(forTf((tfs && tfs.length ? { ...rest, tfs } : rest) as WithTfs, view.current.tf))
         },
-        replayTo: (cur) => replayTo(cur),
+        replayTo: (cur, full) => replayTo(cur, full),
         showRange: (from, to) => c.timeScale().setVisibleRange({ from: t(from), to: t(to) }),
         freezeZone: (z) => {
           const last = bars.current[bars.current.length - 1]?.time ?? z.last
@@ -366,6 +368,7 @@ export default function Chart(p: Props) {
         renderIndicators()
         loadProjections()
         applyDecor()
+        applyCurve(null)
         if (candles.length) latest.current.onPrice?.(candles[candles.length - 1].close)
         if (rp && rp.bars.length) loadTrends(rp.bars[0].time)
         else if (candles.length) loadTrends(candles[0].time)
@@ -395,19 +398,20 @@ export default function Chart(p: Props) {
 
   // ---- relecture (backtest) ---------------------------------------------------------
   /** affiche l'historique de la source jusqu'à la bougie `cur` ; le reste (indicateurs, zones…) suit 4 fois par seconde */
-  function replayTo(cur: number) {
+  function replayTo(cur: number, full = false) {
     const src = latest.current.replay, s = series.current, v = view.current
     if (!src || !s || !v.replay || !v.ready) return       // pas encore chargé : le chargement prendra la bougie en cours
     cur = Math.min(src.bars.length - 1, cur)
     const prev = bars.current.length - 1
     const bar = (b: Candle) => ({ ...b, time: t(b.time) })
-    if (cur < prev || cur - prev > 200 || prev < 0 || bars.current[prev]?.time !== src.bars[prev]?.time) {
+    if (full || cur < prev || cur - prev > 200 || prev < 0 || bars.current[prev]?.time !== src.bars[prev]?.time) {
       bars.current = src.bars.slice(0, cur + 1)
       s.setData(bars.current.map(bar))
       chart.current?.timeScale().scrollToRealTime()
     } else {
       for (let i = prev + 1; i <= cur; i++) { bars.current.push(src.bars[i]); s.update(bar(src.bars[i])) }
     }
+    applyCurve(full || cur < prev || cur - prev > 200 || prev < 0 ? null : prev + 1)
     const last = bars.current[bars.current.length - 1] ?? null
     setLegend(last)
     setCount(bars.current.length)
@@ -427,11 +431,30 @@ export default function Chart(p: Props) {
     const T = bars.current[bars.current.length - 1]?.time
     const d = src && T != null && view.current.replay ? src.decor(T) : null
     segs.current?.setSegments(d?.segments ?? [])
-    equity.current?.setData((d?.equity ?? []).map((x) => ({ time: t(x.time), value: x.value })))
     if (s) {
       replayLines.current.forEach((l) => s.removePriceLine(l))
       replayLines.current = (d?.lines ?? []).map((l) => s.createPriceLine({ price: l.price, color: l.color, lineWidth: 1,
         lineStyle: l.dotted ? LineStyle.Dotted : LineStyle.Dashed, axisLabelVisible: true, title: l.title }))
+    }
+  }
+
+  /** courbes du compte jusqu'à la bougie affichée ; `from` = première bougie à ajouter (null = tout redessiner) */
+  function applyCurve(from: number | null) {
+    const cv = view.current.replay ? latest.current.replay?.curve : undefined
+    const src = latest.current.replay
+    if (!equity.current || !realized.current) return
+    if (!cv || !src) { equity.current.setData([]); realized.current.setData([]); return }
+    const last = bars.current.length - 1
+    const pt = (arr: number[], i: number) => ({ time: t(src.bars[i].time), value: arr[i - cv.start] })
+    if (from == null) {
+      const idx: number[] = []
+      for (let i = cv.start; i <= last && i - cv.start < cv.capital.length; i++) idx.push(i)
+      equity.current.setData(idx.map((i) => pt(cv.capital, i)))
+      realized.current.setData(idx.map((i) => pt(cv.balance, i)))
+    } else {
+      for (let i = Math.max(from, cv.start); i <= last && i - cv.start < cv.capital.length; i++) {
+        equity.current.update(pt(cv.capital, i)); realized.current.update(pt(cv.balance, i))
+      }
     }
   }
 
@@ -659,14 +682,17 @@ export default function Chart(p: Props) {
         })
       }
       // relecture : courbe du solde du backtest dans le dernier panneau
-      equity.current = null
+      equity.current = null; realized.current = null
       if (view.current.replay) {
-        equity.current = c.addSeries(LineSeries, { color: '#f5c542', lineWidth: 2, title: 'solde $', priceLineVisible: false,
-                                                   priceFormat: { type: 'price', precision: 2, minMove: 0.01 } }, ++pane)
-        created.push(equity.current)
+        const pf = { type: 'price' as const, precision: 2, minMove: 0.01 }
+        const ep = ++pane
+        realized.current = c.addSeries(LineSeries, { color: '#9598a1', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'solde réalisé $',
+                                                     priceLineVisible: false, crosshairMarkerVisible: false, priceFormat: pf }, ep)
+        equity.current = c.addSeries(LineSeries, { color: '#f5c542', lineWidth: 2, title: 'capital $ (latent compris)', priceLineVisible: false, priceFormat: pf }, ep)
+        created.push(realized.current, equity.current)
       }
       indSeries.current = { key, series: created }
-      if (equity.current) applyDecor()
+      if (equity.current) applyCurve(null)
       c.panes().forEach((pn, k) => pn.setStretchFactor(k === 0 ? 4 : 1))   // panneaux d'indicateurs de taille égale
       scheduleBand()
     }
