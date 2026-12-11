@@ -588,6 +588,20 @@ export const INDICATORS: IndicatorDef[] = [
     colors: ['#fff176'],
     compute: (b, p, c) => ({ lines: [line(`ROC ${p.n}`, c[0], b, b.map((x, i) => (i < p.n ? null : (100 * (x.close - b[i - p.n].close)) / b[i - p.n].close)))], levels: [0] }),
   },
+  {
+    id: 'move', name: 'Mouvement déjà fait (en ATR)', short: 'Mvt',
+    placement: 'pane',
+    description: 'Chemin parcouru par le prix sur les N dernières bougies, en multiples de l’ATR : clôture − clôture d’il y a N bougies, '
+      + 'divisé par l’ATR. +2 = le prix a déjà monté de 2 ATR ; −2 = il a déjà baissé de 2 ATR. Sert à repérer une entrée « en fin de mouvement ».',
+    params: [{ key: 'n', label: 'Nombre de bougies', default: 24, min: 1, max: 500 }, { key: 'atr', label: 'ATR : période', default: 14, min: 1, max: 200 },
+             { key: 'x', label: 'Repère (± ATR)', default: 2, min: 0, max: 50, step: 0.1 }],
+    colors: ['#4dd0e1'],
+    compute: (b, p, c) => {
+      const A = wilder(trueRange(b), p.atr)
+      return { lines: [line(`Mvt ${p.n}`, c[0], b, b.map((x, i) => (i < p.n || A[i] == null || !A[i] ? null : (x.close - b[i - p.n].close) / A[i]!)))],
+               levels: [-p.x, 0, p.x], precision: 2 }
+    },
+  },
 ]
 
 export const indicatorDef = (id: string) => INDICATORS.find((d) => d.id === id)

@@ -87,6 +87,7 @@ function features(bars: Candle[], tf: number) {
       rsi: n(R[i]),
       ma50: (b.close - n(M50[i])) / n(A[i]) * s,                                 // > 0 = du côté du trade par rapport à la MM50
       candle: Math.sign(b.close - b.open) * s,                                   // bougie du signal dans le sens du trade
+      move: i >= 24 ? ((b.close - bars[i - 24].close) / n(A[i])) * s : NaN,      // déjà parcouru sur 24 bougies, dans le sens du trade (ATR)
     }
   }
 }
@@ -96,7 +97,7 @@ export interface Cond {
   bins: { label: string; test: (f: Record<string, number>) => boolean; avoid?: Avoid }[]
 }
 /** action « éviter » proposée pour une case : tranche horaire (money management) ou suppresseur */
-export type Avoid = { kind: 'hours'; deb: number; fin: number } | { kind: 'rsi'; a: number; b: number } | { kind: 'ma50'; against: boolean }
+export type Avoid = { kind: 'hours'; deb: number; fin: number } | { kind: 'rsi'; a: number; b: number } | { kind: 'ma50'; against: boolean } | { kind: 'move'; x: number }
 
 const DAYS = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi']
 export const CONDS: Cond[] = [
@@ -116,6 +117,11 @@ export const CONDS: Cond[] = [
       { label: 'contre (achat sous / vente au-dessus)', test: (f) => f.ma50 < -0.5, avoid: { kind: 'ma50', against: true } },
       { label: 'près (± 0,5 ATR)', test: (f) => Math.abs(f.ma50) <= 0.5 },
       { label: 'avec (achat au-dessus / vente sous)', test: (f) => f.ma50 > 0.5, avoid: { kind: 'ma50', against: false } }] },
+  { key: 'move', title: 'Mouvement déjà fait dans le sens du trade (24 bougies, ATR)', bins: [
+      { label: 'contre (le prix allait dans l’autre sens)', test: (f) => f.move < 0 },
+      { label: 'faible (0 – 1,5)', test: (f) => f.move >= 0 && f.move <= 1.5 },
+      { label: 'moyen (1,5 – 3)', test: (f) => f.move > 1.5 && f.move <= 3, avoid: { kind: 'move', x: 1.5 } },
+      { label: 'fort (> 3) : fin de mouvement ?', test: (f) => f.move > 3, avoid: { kind: 'move', x: 3 } }] },
   { key: 'candle', title: 'Bougie du signal', bins: [{ label: 'dans le sens du trade', test: (f) => f.candle > 0 }, { label: 'contre', test: (f) => f.candle < 0 }] },
   { key: 'prev', title: 'Décision précédente', bins: [{ label: 'gagnante', test: (f) => f.prev > 0 }, { label: 'perdante', test: (f) => f.prev < 0 }] },
 ]
@@ -170,7 +176,8 @@ function vec(f: Record<string, number>): number[] {
   const z = (x: number) => (Number.isFinite(x) ? x : 0)
   const a = (2 * Math.PI * f.hour) / 24
   return [Math.sin(a), Math.cos(a), z(f.side), z(f.h4), z(f.h1), Math.min(3, z(f.vol)) - 1, (z(f.rsi) - 50) / 20,
-          Math.max(-5, Math.min(5, z(f.ma50))) / 2, z(f.candle), z(f.prev), f.dow === 1 ? 1 : 0, f.dow === 5 ? 1 : 0]
+          Math.max(-5, Math.min(5, z(f.ma50))) / 2, z(f.candle), z(f.prev), f.dow === 1 ? 1 : 0, f.dow === 5 ? 1 : 0,
+          Math.max(-6, Math.min(6, z(f.move))) / 3]
 }
 function fit(X: number[][], y: number[]): number[] {
   const k = X[0].length + 1, w = new Array(k).fill(0), lr = 0.1, l2 = 0.05
@@ -216,6 +223,11 @@ export function avoidRule(av: Avoid): { money: MoneyRule } | { suppressor: Suppr
     const s = newSuppressor('rsi'); s.params = { ...s.params, n: 14 }
     const c = av.a === 0 ? { op: 2, a: av.b, b: 0 } : av.b === 100 ? { op: 1, a: av.a, b: 0 } : { op: 3, a: av.a, b: av.b }
     s.noBuy = { ...c }; s.noSell = { ...c }
+    return { suppressor: s }
+  }
+  if (av.kind === 'move') {
+    const s = newSuppressor('move'); s.params = { n: 24, atr: 14, x: av.x }
+    s.noBuy = { op: 1, a: av.x, b: 0 }; s.noSell = { op: 2, a: -av.x, b: 0 }
     return { suppressor: s }
   }
   const s = newSuppressor('sma'); s.params = { n: 50 }

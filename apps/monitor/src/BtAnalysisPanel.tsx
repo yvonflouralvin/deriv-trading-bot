@@ -13,6 +13,7 @@ const d2 = (v: number) => v.toLocaleString('fr-FR', { minimumFractionDigits: 2, 
 
 function avoidText(a: Avoid): string {
   if (a.kind === 'hours') return `Ne trader que de ${hhmm(a.deb)} à ${hhmm(a.fin)} (money management)`
+  if (a.kind === 'move') return `Suppresseur : pas d’achat si le prix a déjà monté de plus de ${a.x} ATR sur 24 bougies, pas de vente s’il a déjà baissé d’autant`
   if (a.kind === 'rsi') return `Suppresseur : pas de trade si RSI 14 entre ${a.a} et ${a.b}`
   return a.against ? 'Suppresseur : pas d’achat sous la MM50, pas de vente au-dessus' : 'Suppresseur : pas d’achat au-dessus de la MM50, pas de vente en dessous'
 }
