@@ -17,6 +17,7 @@ import NumberField from './NumberField'
 import SuppressorsEditor from './SuppressorsEditor'
 import MoneyEditor from './MoneyEditor'
 import LossOptEditor from './LossOptEditor'
+import BtAnalysisPanel from './BtAnalysisPanel'
 import type { LossOpt } from './lossOpt'
 import type { MoneyRule } from './moneyManagement'
 import type { Suppressor } from './suppressors'
@@ -162,6 +163,7 @@ let replayIds = 0
 
 export default function Backtest(p: Props) {
   const [bt, setBt] = useState<BtPrefs>(() => loadPrefs(p.symbol, p.tf))
+  const [anaOpen, setAnaOpen] = useState(false)
   const set = (x: Partial<BtPrefs>) => setBt((prev) => { const n = { ...prev, ...x }; localStorage.setItem(KEY, JSON.stringify(n)); return n })
   const [watch, setWatch] = useState<WatchItem[]>([])
   const [phase, setPhase] = useState<'idle' | 'loading' | 'paused' | 'playing' | 'done'>('idle')
@@ -608,6 +610,14 @@ export default function Backtest(p: Props) {
                   </table>
                 )}
               </div>
+            )}
+            {r && closed.length > 0 && (
+              <details className="bt-attach" open={anaOpen} onToggle={(e) => setAnaOpen((e.target as HTMLDetailsElement).open)}>
+                <summary className="small"><strong>📊 Réussites / échecs</strong> <span className="muted">(conditions à l'entrée des gagnants et des perdants)</span></summary>
+                {anaOpen && <BtAnalysisPanel bars={r.bars} tf={r.tf} exits={r.exits} money={r.money} count={closed.length}
+                                             onSuppressor={(s) => set({ suppressors: [...bt.suppressors, s] })}
+                                             onMoney={(m) => set({ money: [...(bt.money ?? []), m] })} />}
+              </details>
             )}
             <p className="muted small">
               Simulation : entrée à la clôture de la bougie du signal ; si l'objectif et le stop sont touchés dans la même bougie, le stop compte.
