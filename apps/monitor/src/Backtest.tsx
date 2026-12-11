@@ -82,6 +82,7 @@ interface Run {
   bMoney: number[]                // ce que chacun aurait rapporté ($, au même lot, commission comprise)
   cfg: BtPrefs                    // réglages de lancement (enregistrés avec la séance)
   savedId: number | null          // séance enregistrée sur le serveur
+  capDd: number[]                 // pire repli du capital (latent compris) atteint à chaque bougie depuis le début
   src: ReplaySource               // ce que rejoue le graphique
 }
 
@@ -114,7 +115,7 @@ function summarize(r: Run, cur: number, nX: number) {
   return {
     balance0: r.balance, balance: bal, pct: (100 * (bal - r.balance)) / r.balance, trades: closed.length, wins,
     winRate: closed.length ? wins / closed.length : 0, grossPts: gross, netPts: net, unit: isForex(r.symbol) ? 'pips' : 'points',
-    maxDrawdown: dd, ruin: r.ruin, endTime: r.bars[cur].time, complete: cur >= r.bars.length - 1, lot: r.lot, commission: r.comm,
+    maxDrawdown: dd, maxDrawdownCapital: r.capDd[cur - r.start] ?? 0, ruin: r.ruin, endTime: r.bars[cur].time, complete: cur >= r.bars.length - 1, lot: r.lot, commission: r.comm,
     label: signalToolLabel(r.inst),
     blocked: blockedSummary(r, r.bars[cur].time),
   }
@@ -228,7 +229,7 @@ export default function Backtest(p: Props) {
 
   /** décor du graphique à l'heure T (trades de la stratégie testée, solde, trade en cours), recalculé si besoin */
   function makeDecor(r: Run): (T: number) => ReplayDecor {
-    let key = '', last: ReplayDecor = { markers: [], segments: [], equity: [], lines: [] }
+    let key = '', last: ReplayDecor = { markers: [], segments: [], lines: [] }
     const def = signalToolDef(r.inst.id)!
     const toPts = r.pip / pointSize(r.symbol)
     return (T) => {
@@ -258,28 +259,20 @@ export default function Backtest(p: Props) {
         m.push({ time: t(x.exit!.time), position: up ? 'aboveBar' : 'belowBar', shape: 'circle', color: '#787b86', size: 0.6,
                  text: `(${sgn(x.exit!.pips * toPts, 0)})` })
       }
-      // évolution du solde : un point par sortie (le dernier si plusieurs sorties sur la même bougie)
-      const equity: { time: number; value: number }[] = [{ time: r.bars[r.start].time, value: r.balance }]
-      let cum = r.balance
-      for (const [j, x] of r.exits.slice(0, nX).entries()) {
-        cum += r.money[j]
-        const tt = Math.max(x.exit!.time, r.bars[r.start].time)
-        if (equity[equity.length - 1].time === tt) equity[equity.length - 1].value = cum; else equity.push({ time: tt, value: cum })
-      }
       const lines: ReplayDecor['lines'] = []
       if (open) {
         lines.push({ price: open.price, color: '#9598a1', title: open.side === 'up' ? 'achat' : 'vente', dotted: true })
         if (open.tp != null) lines.push({ price: open.tp, color: '#26a69a', title: 'objectif' })
         if (open.sl != null) lines.push({ price: open.sl, color: '#ef5350', title: 'stop' })
       }
-      last = { markers: m, equity, lines,
+      last = { markers: m, lines,
                segments: r.exits.slice(0, nX).map((x) => ({ t0: x.time, p0: x.price, t1: x.exit!.time, p1: x.exit!.price, win: x.exit!.pips > 0 })) }
       return last
     }
   }
 
   /** affiche l'historique jusqu'à la bougie `to` (incluse) sur le graphique */
-  function show(to: number) {
+  function show(to: number, full = false) {
     const r = run.current
     if (!r) return
     to = Math.max(r.start, Math.min(r.bars.length - 1, to))
@@ -288,7 +281,7 @@ export default function Backtest(p: Props) {
     let nE = r.events.findIndex((x) => x.time > T); if (nE < 0) nE = r.events.length
     let nX = r.exits.findIndex((x) => x.exit!.time > T); if (nX < 0) nX = r.exits.length
     r.nE = nE; r.nX = nX
-    p.chart.current?.replayTo?.(to)
+    p.chart.current?.replayTo?.(to, full)
     setSnap({ r, cur: r.cur, nE: r.nE, nX: r.nX })
   }
 
@@ -324,12 +317,33 @@ export default function Backtest(p: Props) {
       const c = tradeCalc(r.symbol, x.price, x.exit!.price, r.lot * (x.lot ?? 1), { ...DERIV_FEES, commission_value: r.comm })
       return x.side === 'up' ? c.netBuy : c.netSell
     })
+    // courbes du compte, bougie par bougie : solde réalisé, et capital = solde + latent des trades ouverts (à la clôture)
+    const trades = r.events.filter((x) => !x.mark && !x.blocked && (x.tp != null || x.sl != null))
+    const capital: number[] = [], balance: number[] = []
+    const open = new Set<ToolSignal>()
+    let ie = 0, ix = 0, b0 = r.balance, peak = r.balance, dd = 0
+    r.capDd = []
+    for (let i = r.start; i < r.bars.length; i++) {
+      const T = r.bars[i].time, close = r.bars[i].close
+      while (ie < trades.length && trades[ie].time <= T) open.add(trades[ie++])
+      while (ix < r.exits.length && r.exits[ix].exit!.time <= T) { b0 += r.money[ix]; open.delete(r.exits[ix]); ix++ }
+      if (r.ruin != null && T >= r.ruin) open.clear()               // compte à zéro : plus rien d'ouvert
+      let lat = 0
+      for (const x of open) {
+        if (x.exit && x.exit.time <= T) continue
+        const c = tradeCalc(r.symbol, x.price, close, r.lot * (x.lot ?? 1), { ...DERIV_FEES, commission_value: r.comm })
+        lat += x.side === 'up' ? c.netBuy : c.netSell
+      }
+      capital.push(b0 + lat); balance.push(b0)
+      peak = Math.max(peak, b0 + lat); dd = Math.min(dd, b0 + lat - peak); r.capDd.push(dd)
+    }
+    r.src.curve = { start: r.start, capital, balance }
     r.nE = r.nX = -1
   }
 
   // les outils IA reçoivent leurs probabilités plus tard : on recalcule à leur arrivée
   useEffect(() => {
-    const on = () => { const r = run.current; if (r) { compute(); r.src.decor = makeDecor(r); show(r.cur) } }
+    const on = () => { const r = run.current; if (r) { compute(); r.src.decor = makeDecor(r); show(r.cur, true) } }
     window.addEventListener(AI_READY_EVENT, on)
     return () => window.removeEventListener(AI_READY_EVENT, on)
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
@@ -377,11 +391,11 @@ export default function Backtest(p: Props) {
         setMsg(bars.length ? `Aucune bougie dans cet intervalle : l'historique s'arrête le ${fmtDate(bars[bars.length - 1].time)}.` : 'Aucune bougie pour cet actif dans cette unité de temps.')
         return
       }
-      const src: ReplaySource = { id: ++replayIds, symbol: cfg.symbol, tf: cfg.tf, bars, cur: start, decor: () => ({ markers: [], segments: [], equity: [], lines: [] }) }
+      const src: ReplaySource = { id: ++replayIds, symbol: cfg.symbol, tf: cfg.tf, bars, cur: start, decor: () => ({ markers: [], segments: [], lines: [] }) }
       const r: Run = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true, suppressors: cfg.suppressors ?? [] }, pip: pipSize(cfg.symbol),
                        tf: cfg.tf, symbol: cfg.symbol, key: settingsKey, events: [], exits: [], nE: -1, nX: -1,
                        money: [], costPts: [], balance: cfg.balance, lot: cfg.lot, comm, ruin: null,
-                       bExits: [], bMoney: [], cfg: { ...cfg }, savedId, src }
+                       bExits: [], bMoney: [], cfg: { ...cfg }, savedId, src, capDd: [] }
       run.current = r
       compute()
       src.decor = makeDecor(r)
@@ -533,7 +547,8 @@ export default function Backtest(p: Props) {
                 <tr><td>Solde de départ</td><td>{usd(bal0).replace('+', '')}</td></tr>
                 <tr><td><strong>Solde (trades clôturés)</strong></td><td className={bal >= bal0 ? 'up' : 'down'}><strong>{usd(bal).replace('+', '')}</strong> ({sgn((100 * (bal - bal0)) / bal0, 1)} %)</td></tr>
                 {openNow > 0 && <tr><td>Avec le trade en cours (latent)</td><td className={latent >= 0 ? 'up' : 'down'}>{usd(bal + latent).replace('+', '')} ({usd(latent)})</td></tr>}
-                <tr><td>Pire repli du solde</td><td className="down">{usd(mDd)}</td></tr>
+                <tr><td>Pire repli du solde (réalisé)</td><td className="down">{usd(mDd)}</td></tr>
+                <tr><td>Pire repli du capital (latent compris)</td><td className="down">{usd(r?.capDd[cur - r.start] ?? 0)}</td></tr>
                 {r?.ruin != null && <tr><td colSpan={2} className="down">Compte à zéro le {fmtDate(r.ruin)} : backtest arrêté.</td></tr>}
                 <tr><td>Signaux</td><td>{shown.length}</td></tr>
                 <tr><td>Trades clôturés</td><td>{closed.length}{openNow ? ` (+${openNow} en cours)` : ''}</td></tr>
