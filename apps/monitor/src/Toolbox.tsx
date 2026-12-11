@@ -301,7 +301,7 @@ function SignalsTab(p: Props) {
                 </div>
                 <TfPicker value={s.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(s.uid, { tfs: v ?? undefined })} />
                 {exits && <SuppressorsEditor value={s.suppressors} onChange={(v) => upd(s.uid, { suppressors: v })} />}
-                {exits && !d.simulate && <MoneyEditor value={s.money} onChange={(v) => upd(s.uid, { money: v })} />}
+                {exits && <MoneyEditor value={s.money} onChange={(v) => upd(s.uid, { money: v })} />}
                 {s.id === 'rsi-bol' && (() => {
                   const rsiUid = `sig-${s.uid}-rsi`, bbUid = `sig-${s.uid}-bb`
                   const has = p.indicators.some((i) => i.uid === rsiUid || i.uid === bbUid)
