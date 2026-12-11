@@ -326,7 +326,7 @@ function SignalsTab(p: Props) {
                     {exits ? (
                       <table className="tb-table">
                         <tbody>
-                          <tr><td>Signaux pris</td><td>{r.stats.signals}{q.one >= 1 ? ' (un trade à la fois)' : ''}</td></tr>
+                          <tr><td>Signaux pris</td><td>{r.stats.signals}{q.one >= 1 ? (Math.round(q.one) === 1 ? ' (un trade à la fois)' : ` (au plus ${Math.round(q.one)} ouverts ensemble)`) : ''}</td></tr>
                           <tr><td>Trades clôturés</td><td>{r.stats.trades} · {r.stats.trades ? Math.round((100 * r.stats.wins) / r.stats.trades) : 0} % gagnants{r.stats.open ? ` · ${r.stats.open} en cours` : ''}</td></tr>
                           <tr><td>Résultat brut</td><td className={r.stats.grossPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.grossPips)} pips</td></tr>
                           <tr><td>Résultat net (frais {q.cost} pips/trade)</td><td className={r.stats.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.netPips)} pips</td></tr>

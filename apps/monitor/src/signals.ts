@@ -77,7 +77,7 @@ const onOff = (key: string, label: string, def = 1): IndicatorParam => ({ key, l
 const exitParams = (tp: number, sl: number): IndicatorParam[] => [
   { key: 'tp', label: 'Objectif (pips, 0 = aucun)', default: tp, min: 0, max: 5000, step: 1 },
   { key: 'sl', label: 'Stop (pips, 0 = aucun)', default: sl, min: 0, max: 5000, step: 1 },
-  onOff('one', 'Un trade à la fois'),
+  { key: 'one', label: 'Trades ouverts en même temps (0 = sans limite, 1 = un à la fois)', default: 1, min: 0, max: 100, step: 1 },
   { key: 'cost', label: 'Frais par trade (pips)', default: 2.6, min: 0, max: 100, step: 0.1 },
 ]
 
@@ -583,7 +583,8 @@ export function signalToolLabel(s: SignalInstance): string {
 /**
  * Signaux d'un outil sur `bars` (la dernière bougie, en cours de formation, est ignorée) et sortie simulée :
  * objectif / stop en pips suivis sur les bougies suivantes ; si les deux sont touchés dans la même bougie, on compte
- * le stop (prudent). « Un trade à la fois » : les signaux reçus pendant un trade ouvert sont ignorés.
+ * le stop (prudent). « Trades ouverts en même temps » (N ≥ 1) : un signal reçu alors que N trades sont déjà ouverts
+ * est ignoré (N = 1 : un trade à la fois) ; 0 = sans limite.
  */
 export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, tf: number): SignalResult | null {
   const d = signalToolDef(s.id)
@@ -613,26 +614,28 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
   const raw = d.detect(closed, q, pip)
   const tp = q.tp > 0 ? q.tp * pip : null, sl = q.sl > 0 ? q.sl * pip : null
   const exits = tp != null || sl != null || Boolean(q.figTp) || Boolean(q.figSl)
-  const one = exits && q.one >= 1
+  const maxOpen = exits && q.one >= 1 ? Math.round(q.one) : Infinity
+  // bougie de sortie de chaque trade (Infinity s'il est encore ouvert) : un trade occupe sa place jusqu'à sa bougie de sortie comprise
+  const ends: number[] = [], endsBlocked: number[] = []       // trades pris / non pris (comptés à part, sinon ils se chevauchent)
+  const full = (e: number[], i: number) => maxOpen < Infinity && e.filter((x) => x >= i).length >= maxOpen
   const list: ToolSignal[] = []
   const st: SignalStats = { signals: 0, trades: 0, wins: 0, losses: 0, open: 0, grossPips: 0, netPips: 0,
                             blocked: { signals: 0, trades: 0, wins: 0, grossPips: 0, netPips: 0 } }
   const check = suppressorCheck(s.suppressors, closed)
   const gate = exits ? moneyGate(s.money, aiContext().symbol, q.cost) : null
   const lo = s.lossOpt?.on && s.lossOpt.dist > 0 && s.lossOpt.pct > 0 ? s.lossOpt : null
-  let busyUntil = -1, busyBlocked = -1          // « un trade à la fois » : aussi entre trades non pris (sinon ils se chevauchent)
   for (const r of raw) {
     if (r.mark) {                                   // repère : affiché, sans trade
       const x = closed[r.i]
       if (x) list.push({ time: x.time, side: r.side, price: x.close, detail: r.detail, label: r.label, mark: true })
       continue
     }
-    if (one && r.i <= busyUntil) continue
+    if (full(ends, r.i)) continue
     const x = closed[r.i], sign = r.side === 'up' ? 1 : -1, entry = x.close
     const sig: ToolSignal = { time: x.time, side: r.side, price: entry, detail: r.detail, label: r.label }
     const why = check?.(r.i, r.side) ?? gate?.check(x.time, x.time + tf) ?? null
     if (why) {
-      if (one && r.i <= busyBlocked) continue
+      if (full(endsBlocked, r.i)) continue
       sig.blocked = why
     }
     // niveaux de sortie (prix) : ceux de la figure si demandés et du bon côté, sinon en pips
@@ -666,7 +669,7 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
           st.blocked.grossPips += t.exit.pips * w
           st.blocked.netPips += (t.exit.pips - q.cost) * w
         }
-        if (sig.exit) busyBlocked = j; else { sig.open = true; busyBlocked = Infinity }
+        if (sig.exit) endsBlocked.push(j); else { sig.open = true; endsBlocked.push(Infinity) }
       } else {
         for (const t of [sig, ...hedges]) {
           gate?.take(x.time + tf, t, x.time)
@@ -677,7 +680,7 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
           st.grossPips += t.exit.pips * w
           st.netPips += (t.exit.pips - q.cost) * w
         }
-        if (sig.exit) busyUntil = j; else { sig.open = true; busyUntil = Infinity }
+        if (sig.exit) ends.push(j); else { sig.open = true; ends.push(Infinity) }
       }
       list.push(...hedges)
     }
