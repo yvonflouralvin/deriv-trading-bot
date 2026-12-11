@@ -386,3 +386,14 @@ input.invalid { border-color: var(--down); }
 .supp .tb-row select { flex: 1; min-width: 0; }
 .tb-body { overflow-x: hidden; }
 .tb-item .grow { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+/* backtest : réussites / échecs */
+.bt-ana { min-width: 0; }
+.bt-ana-t { font-size: 11px; }
+.bt-ana-t td { white-space: nowrap; }
+.bt-ana-t td:first-child { white-space: normal; }
+.bt-ana-h td { color: #b2b5be; font-weight: 600; padding-top: 6px; border-top: 1px solid #2a2e39; }
+.bt-ana-all td { font-weight: 600; }
+.bt-ana-good td:first-child { color: #26a69a; }
+.bt-ana-bad td:first-child { color: #ef5350; }
+.bt-ana-t button { padding: 0 4px; margin-left: 4px; }
+.bt-warn { color: #f5c542; }
