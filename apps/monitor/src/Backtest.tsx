@@ -16,6 +16,8 @@ import { viewUrl } from './sync'
 import NumberField from './NumberField'
 import SuppressorsEditor from './SuppressorsEditor'
 import MoneyEditor from './MoneyEditor'
+import LossOptEditor from './LossOptEditor'
+import type { LossOpt } from './lossOpt'
 import type { MoneyRule } from './moneyManagement'
 import type { Suppressor } from './suppressors'
 
@@ -33,6 +35,7 @@ interface BtPrefs {
   commPct: number                 // commission aller-retour en % du nominal ; 0 = valeur Deriv mesurée pour l'actif
   suppressors: Suppressor[]       // suppresseurs de biais de l'outil testé (trades non pris, comptés à part)
   money: MoneyRule[]              // money management de l'outil testé (limites par jour)
+  lossOpt?: LossOpt               // loss optimisation de l'outil testé (distance en pips de l'outil)
 }
 /** commissions Multipliers mesurées sur Deriv (nov. 2026, % du nominal) ; forex par défaut 0,024 % */
 const DERIV_COMM: Record<string, number> = { R_75: 0.045, R_100: 0.057, '1HZ100V': 0.051, '1HZ75V': 0.045, frxUSDJPY: 0.031 }
@@ -104,7 +107,7 @@ function derive(cfg: BtPrefs) {
   const comm = cfg.commPct > 0 ? cfg.commPct : autoComm(cfg.symbol)
   // money management : la perte en % se calcule avec le solde, le lot et la commission du backtest
   const money = (cfg.money ?? []).map((r) => (r.kind === 'loss' ? { ...r, params: { ...r.params, solde: cfg.balance, lot: cfg.lot, comm } } : r))
-  const key = JSON.stringify([cfg.symbol, cfg.tf, d.id, qRun, cfg.from, cfg.to, cfg.balance, cfg.lot, comm, cfg.suppressors ?? [], money])
+  const key = JSON.stringify([cfg.symbol, cfg.tf, d.id, qRun, cfg.from, cfg.to, cfg.balance, cfg.lot, comm, cfg.suppressors ?? [], money, d.simulate ? null : cfg.lossOpt ?? null])
   return { d, q, qRun, pt, pip, comm, key, money }
 }
 
@@ -397,7 +400,7 @@ export default function Backtest(p: Props) {
         return
       }
       const src: ReplaySource = { id: ++replayIds, symbol: cfg.symbol, tf: cfg.tf, bars, cur: start, decor: () => ({ markers: [], segments: [], lines: [] }) }
-      const r: Run = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true, suppressors: cfg.suppressors ?? [], money }, pip: pipSize(cfg.symbol),
+      const r: Run = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true, suppressors: cfg.suppressors ?? [], money, lossOpt: d.simulate ? undefined : cfg.lossOpt }, pip: pipSize(cfg.symbol),
                        tf: cfg.tf, symbol: cfg.symbol, key: settingsKey, events: [], exits: [], nE: -1, nX: -1,
                        money: [], costPts: [], balance: cfg.balance, lot: cfg.lot, comm, ruin: null,
                        bExits: [], bMoney: [], cfg: { ...cfg }, savedId, src, capDd: [] }
@@ -444,7 +447,7 @@ export default function Backtest(p: Props) {
   let mPeak = bal0, mDd = 0, mCum = bal0
   for (const v of money) { mCum += v; mPeak = Math.max(mPeak, mCum); mDd = Math.min(mDd, mCum - mPeak) }
   const ip = r?.inst.params ?? qRun
-  const be = !d.simulate && ip.tp > 0 && ip.sl > 0 && !ip.figTp && !ip.figSl ? { gross: ip.sl / (ip.tp + ip.sl), net: (ip.sl * toPts + cost) / ((ip.tp + ip.sl) * toPts) } : null
+  const be = !d.simulate && !r?.inst.lossOpt?.on && ip.tp > 0 && ip.sl > 0 && !ip.figTp && !ip.figSl ? { gross: ip.sl / (ip.tp + ip.sl), net: (ip.sl * toPts + cost) / ((ip.tp + ip.sl) * toPts) } : null
   const T = r ? r.bars[cur].time : 0
   const openList = r ? shown.filter((x) => !x.exit || x.exit.time > T).filter((x) => x.tp != null || x.sl != null) : []
   const openNow = openList.length
@@ -506,7 +509,7 @@ export default function Backtest(p: Props) {
               <select value="" onChange={(e) => {
                 const s = p.chartTools.find((x) => x.uid === e.target.value)
                 if (s) set({ toolId: s.id, params: { ...bt.params, [s.id]: { ...s.params } }, suppressors: (s.suppressors ?? []).map((x) => ({ ...x })),
-                            money: (s.money ?? []).map((x) => ({ ...x, params: { ...x.params } })) })
+                            money: (s.money ?? []).map((x) => ({ ...x, params: { ...x.params } })), lossOpt: s.lossOpt ? { ...s.lossOpt } : undefined })
               }}>
                 <option value="">—</option>
                 {p.chartTools.filter((s) => signalToolDef(s.id)).map((s) => <option key={s.uid} value={s.uid}>{signalToolLabel(s)}</option>)}
@@ -538,6 +541,12 @@ export default function Backtest(p: Props) {
             <summary className="small">Money management ({(bt.money ?? []).filter((x) => x.on).length})</summary>
             <MoneyEditor value={bt.money} onChange={(v) => set({ money: v })} account />
           </details>
+          {!d.simulate && (
+            <details className="bt-attach" open={!!bt.lossOpt}>
+              <summary className="small">Loss optimisation {bt.lossOpt?.on ? '(hedge partiel)' : ''}</summary>
+              <LossOptEditor value={bt.lossOpt} onChange={(v) => set({ lossOpt: v })} unit="points" scale={pip / pt} />
+            </details>
+          )}
           <p className="muted small">
             Le graphique de droite est le graphique réel, en relecture : objets de dessin, indicateurs, outils de signaux, zones,
             projections, tendances et news y sont disponibles (barre de gauche et 🧰 boîte à outils). Rien de ce qui suit la bougie
@@ -560,8 +569,9 @@ export default function Backtest(p: Props) {
                 <tr><td>Pire repli du solde (réalisé)</td><td className="down">{usd(mDd)}</td></tr>
                 <tr><td>Pire repli du capital (latent compris)</td><td className="down">{usd(r?.capDd[cur - r.start] ?? 0)}</td></tr>
                 {r?.ruin != null && <tr><td colSpan={2} className="down">Compte à zéro le {fmtDate(r.ruin)} : backtest arrêté.</td></tr>}
-                <tr><td>Signaux</td><td>{shown.length}</td></tr>
+                <tr><td>Signaux</td><td>{shown.filter((x) => x.of == null).length}</td></tr>
                 <tr><td>Trades clôturés</td><td>{closed.length}{openNow ? ` (+${openNow} en cours)` : ''}</td></tr>
+                {closed.some((x) => x.of != null) && <tr><td>dont hedges (loss optimisation)</td><td>{closed.filter((x) => x.of != null).length} · lot {r?.inst.lossOpt?.pct ?? '?'} %</td></tr>}
                 <tr><td>Gagnants</td><td>{closed.length ? `${pct(wr)} ± ${pct(margin)}` : '—'}</td></tr>
                 {be && <tr><td>Rentable au-dessus de</td><td>{pct(be.gross)} brut · {pct(be.net)} avec frais</td></tr>}
                 <tr><td>Lot · objectif · stop</td><td>{r?.lot ?? bt.lot} lot · {ip.tp > 0 ? `${sgn(ip.tp * toPts, 0).replace('+', '')} ${unit}` : ip.figTp ? 'figure' : '—'} · {ip.sl > 0 ? `${sgn(ip.sl * toPts, 0).replace('+', '')} ${unit}` : ip.figSl ? 'figure' : '—'}</td></tr>

@@ -75,7 +75,8 @@ export function moneyGate(rules: MoneyRule[] | undefined, symbol: string, cost: 
           if (!inside) return `Money management : hors de la tranche ${hhmm(p.deb)}–${hhmm(p.fin)} (UTC)`
         } else if (r.kind === 'trades') {
           const today = taken.filter((x) => x.at >= d0)
-          const n = unit === 'cycle' ? new Set(today.map((x) => x.group)).size : today.length
+          // un trade principal et ses hedges (loss optimisation), ou un cycle de hedging, comptent pour un
+          const n = new Set(today.map((x, k) => x.group ?? `t${k}`)).size
           if (n >= p.max) return `Money management : ${n} ${unit}${n > 1 ? 's' : ''} déjà ${unit === 'cycle' ? 'démarré' : 'pris'}${n > 1 ? 's' : ''} aujourd'hui (max ${p.max})`
         } else {
           // fermetures connues à la clôture de la bougie du signal
