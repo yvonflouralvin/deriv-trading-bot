@@ -15,6 +15,8 @@ import { DERIV_FEES, isForex, pipSize, tradeCalc, usd } from './instruments'
 import { viewUrl } from './sync'
 import NumberField from './NumberField'
 import SuppressorsEditor from './SuppressorsEditor'
+import MoneyEditor from './MoneyEditor'
+import type { MoneyRule } from './moneyManagement'
 import type { Suppressor } from './suppressors'
 
 const t = (s: number) => s as UTCTimestamp
@@ -30,6 +32,7 @@ interface BtPrefs {
   tpPts: number; slPts: number    // objectif / stop en points ; 0 = ceux de la stratégie
   commPct: number                 // commission aller-retour en % du nominal ; 0 = valeur Deriv mesurée pour l'actif
   suppressors: Suppressor[]       // suppresseurs de biais de l'outil testé (trades non pris, comptés à part)
+  money: MoneyRule[]              // money management de l'outil testé (limites par jour)
 }
 /** commissions Multipliers mesurées sur Deriv (nov. 2026, % du nominal) ; forex par défaut 0,024 % */
 const DERIV_COMM: Record<string, number> = { R_75: 0.045, R_100: 0.057, '1HZ100V': 0.051, '1HZ75V': 0.045, frxUSDJPY: 0.031 }
@@ -40,7 +43,7 @@ const day = (d: Date) => d.toISOString().slice(0, 10)
 function loadPrefs(symbol: string, tf: number): BtPrefs {
   const now = Date.now()
   const def: BtPrefs = { symbol, tf, toolId: 'rsi-bol', params: {}, from: day(new Date(now - 30 * 86400e3)), to: day(new Date(now)), speed: 20,
-                      balance: 1000, lot: 0.1, tpPts: 0, slPts: 0, commPct: 0, suppressors: [] }
+                      balance: 1000, lot: 0.1, tpPts: 0, slPts: 0, commPct: 0, suppressors: [], money: [] }
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? '{}')
     delete saved.indicators; delete saved.signals         // anciens réglages : remplacés par la boîte à outils du graphique
@@ -99,8 +102,10 @@ function derive(cfg: BtPrefs) {
   // outils qui gèrent leur compte (hedging) : solde, lot et commission du backtest
   if (d.params.some((x) => x.key === 'solde')) { qRun.solde = cfg.balance; qRun.lot = cfg.lot; qRun.comm = comm0 }
   const comm = cfg.commPct > 0 ? cfg.commPct : autoComm(cfg.symbol)
-  const key = JSON.stringify([cfg.symbol, cfg.tf, d.id, qRun, cfg.from, cfg.to, cfg.balance, cfg.lot, comm, cfg.suppressors ?? []])
-  return { d, q, qRun, pt, pip, comm, key }
+  // money management : la perte en % se calcule avec le solde, le lot et la commission du backtest
+  const money = (cfg.money ?? []).map((r) => (r.kind === 'loss' ? { ...r, params: { ...r.params, solde: cfg.balance, lot: cfg.lot, comm } } : r))
+  const key = JSON.stringify([cfg.symbol, cfg.tf, d.id, qRun, cfg.from, cfg.to, cfg.balance, cfg.lot, comm, cfg.suppressors ?? [], money])
+  return { d, q, qRun, pt, pip, comm, key, money }
 }
 
 /** bilan d'un backtest à la bougie `cur` (enregistré avec la séance) */
@@ -378,7 +383,7 @@ export default function Backtest(p: Props) {
 
   /** charge et lance un backtest ; `speed` force la vitesse (0 = instantané), `savedId` rattache à une séance existante */
   async function launch(cfg: BtPrefs = bt, speed = cfg.speed, savedId: number | null = null, seekTime: number | null = null) {
-    const { d, qRun, comm, key: settingsKey } = derive(cfg)
+    const { d, qRun, comm, key: settingsKey, money } = derive(cfg)
     const fromTs = Date.parse(`${cfg.from}T00:00:00Z`) / 1000, toTs = Date.parse(`${cfg.to}T00:00:00Z`) / 1000 + 86400
     if (!Number.isFinite(fromTs) || !Number.isFinite(toTs) || toTs <= fromTs) { setMsg('La date de fin doit être après la date de début.'); return }
     setPhase('loading'); setMsg('Chargement des bougies…')
@@ -392,7 +397,7 @@ export default function Backtest(p: Props) {
         return
       }
       const src: ReplaySource = { id: ++replayIds, symbol: cfg.symbol, tf: cfg.tf, bars, cur: start, decor: () => ({ markers: [], segments: [], lines: [] }) }
-      const r: Run = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true, suppressors: cfg.suppressors ?? [] }, pip: pipSize(cfg.symbol),
+      const r: Run = { bars, start, cur: start, inst: { uid: 'backtest', id: d.id, params: qRun, visible: true, suppressors: cfg.suppressors ?? [], money }, pip: pipSize(cfg.symbol),
                        tf: cfg.tf, symbol: cfg.symbol, key: settingsKey, events: [], exits: [], nE: -1, nX: -1,
                        money: [], costPts: [], balance: cfg.balance, lot: cfg.lot, comm, ruin: null,
                        bExits: [], bMoney: [], cfg: { ...cfg }, savedId, src, capDd: [] }
@@ -500,7 +505,8 @@ export default function Backtest(p: Props) {
             <label><span>Reprendre les réglages d'un outil du graphique</span>
               <select value="" onChange={(e) => {
                 const s = p.chartTools.find((x) => x.uid === e.target.value)
-                if (s) set({ toolId: s.id, params: { ...bt.params, [s.id]: { ...s.params } }, suppressors: (s.suppressors ?? []).map((x) => ({ ...x })) })
+                if (s) set({ toolId: s.id, params: { ...bt.params, [s.id]: { ...s.params } }, suppressors: (s.suppressors ?? []).map((x) => ({ ...x })),
+                            money: (s.money ?? []).map((x) => ({ ...x, params: { ...x.params } })) })
               }}>
                 <option value="">—</option>
                 {p.chartTools.filter((s) => signalToolDef(s.id)).map((s) => <option key={s.uid} value={s.uid}>{signalToolLabel(s)}</option>)}
@@ -528,6 +534,12 @@ export default function Backtest(p: Props) {
             <summary className="small">Suppresseurs de biais ({bt.suppressors.filter((x) => x.on).length})</summary>
             <SuppressorsEditor value={bt.suppressors} onChange={(v) => set({ suppressors: v })} />
           </details>
+          {!d.simulate && (
+            <details className="bt-attach" open={(bt.money ?? []).length > 0}>
+              <summary className="small">Money management ({(bt.money ?? []).filter((x) => x.on).length})</summary>
+              <MoneyEditor value={bt.money} onChange={(v) => set({ money: v })} account />
+            </details>
+          )}
           <p className="muted small">
             Le graphique de droite est le graphique réel, en relecture : objets de dessin, indicateurs, outils de signaux, zones,
             projections, tendances et news y sont disponibles (barre de gauche et 🧰 boîte à outils). Rien de ce qui suit la bougie
@@ -563,13 +575,13 @@ export default function Backtest(p: Props) {
             </table>
             {blk && blk.signals > 0 && (
               <div className="bt-blocked">
-                <strong className="small">⛔ Trades non pris (suppresseurs de biais)</strong>
+                <strong className="small">⛔ Trades non pris (suppresseurs de biais, money management)</strong>
                 <table className="tb-table bt-stats">
                   <tbody>
                     <tr><td>Signaux bloqués</td><td>{blk.signals}</td></tr>
                     <tr><td>Clôturés (simulés)</td><td>{blk.trades}{blk.trades ? ` · ${pct(blk.winRate)} gagnants` : ''}</td></tr>
                     <tr><td>Ce qu'ils auraient donné</td><td className={blk.money >= 0 ? 'up' : 'down'}>{usd(blk.money)} · {sgn(blk.grossPts, 0)} {unit} brut</td></tr>
-                    <tr><td>Bilan des suppresseurs</td><td className={blk.money <= 0 ? 'up' : 'down'}>{blk.money <= 0 ? `perte évitée : ${usd(-blk.money).replace('+', '')}` : `gain manqué : ${usd(blk.money).replace('+', '')}`}</td></tr>
+                    <tr><td>Bilan des filtres</td><td className={blk.money <= 0 ? 'up' : 'down'}>{blk.money <= 0 ? `perte évitée : ${usd(-blk.money).replace('+', '')}` : `gain manqué : ${usd(blk.money).replace('+', '')}`}</td></tr>
                   </tbody>
                 </table>
                 {blkList.length > 0 && (
