@@ -4,6 +4,7 @@
 // l'historique chargé. Ce bilan est indicatif : il ne remplace pas une évaluation sur un long historique.
 
 import { suppressorCheck, type Suppressor } from './suppressors'
+import { moneyGate, type MoneyRule } from './moneyManagement'
 import type { Candle } from './api'
 import { aiModelName, aiParamDefs, aiParamsOf, aiServerParamDefs, atrSeries, bollingerSeries, rsiSeries, type IndicatorParam } from './indicators'
 import { aiContext, aiResult, aiServerSeries, closedCandles } from './aiClient'
@@ -22,7 +23,7 @@ export interface ToolSignal {
   sl?: number
   mark?: boolean                // repère seulement (ex. signal de l'UT supérieure recherché) : ni trade ni bilan
   lot?: number                  // multiplicateur du lot de base (hedging) ; absent = 1
-  blocked?: string              // trade NON pris : bloqué par un suppresseur de biais (raison) ; résultat simulé à part
+  blocked?: string              // trade NON pris : bloqué par un suppresseur de biais ou le money management (raison) ; résultat simulé à part
 }
 
 export interface SignalStats {
@@ -61,6 +62,7 @@ export interface SignalInstance {
   visible: boolean
   tfs?: number[]                // unités de temps où l'outil est affiché ; absent = toutes
   suppressors?: Suppressor[]    // suppresseurs de biais : conditions où le trade n'est pas pris
+  money?: MoneyRule[]           // money management : limites par jour (trades, tranche horaire, perte)
 }
 
 const fr = (v: number, d: number) => v.toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d })
@@ -576,6 +578,7 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
   const st: SignalStats = { signals: 0, trades: 0, wins: 0, losses: 0, open: 0, grossPips: 0, netPips: 0,
                             blocked: { signals: 0, trades: 0, wins: 0, grossPips: 0, netPips: 0 } }
   const check = suppressorCheck(s.suppressors, closed)
+  const gate = exits ? moneyGate(s.money, aiContext().symbol, q.cost) : null
   let busyUntil = -1, busyBlocked = -1          // « un trade à la fois » : aussi entre trades non pris (sinon ils se chevauchent)
   for (const r of raw) {
     if (r.mark) {                                   // repère : affiché, sans trade
@@ -586,7 +589,7 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
     if (one && r.i <= busyUntil) continue
     const x = closed[r.i], sign = r.side === 'up' ? 1 : -1, entry = x.close
     const sig: ToolSignal = { time: x.time, side: r.side, price: entry, detail: r.detail, label: r.label }
-    const why = check?.(r.i, r.side)
+    const why = check?.(r.i, r.side) ?? gate?.check(x.time, x.time + tf) ?? null
     if (why) {
       if (one && r.i <= busyBlocked) continue
       sig.blocked = why
@@ -619,12 +622,14 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
           busyBlocked = j
         } else { sig.open = true; busyBlocked = Infinity }
       } else if (sig.exit) {
+        gate?.take(x.time + tf, sig)
         st.trades++
         if (sig.exit.pips > 0) st.wins++; else st.losses++
         st.grossPips += sig.exit.pips
         st.netPips += sig.exit.pips - q.cost
         busyUntil = j
       } else {
+        gate?.take(x.time + tf, sig)
         sig.open = true; st.open++
         busyUntil = Infinity
       }

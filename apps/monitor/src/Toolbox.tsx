@@ -8,6 +8,7 @@ import NewsTab from './News'
 import type { NewsPrefs } from './api'
 import NumberField from './NumberField'
 import SuppressorsEditor from './SuppressorsEditor'
+import MoneyEditor from './MoneyEditor'
 import type { ChartHandle } from './Chart'
 import { drawingTfs } from './drawingVis'
 import { INDICATORS, aiParamsOf, indicatorDef, indicatorLabel, newIndicator, shownOnTf, type IndicatorInstance } from './indicators'
@@ -300,6 +301,7 @@ function SignalsTab(p: Props) {
                 </div>
                 <TfPicker value={s.tfs} timeframes={p.timeframes} current={p.tf} onChange={(v) => upd(s.uid, { tfs: v ?? undefined })} />
                 {exits && <SuppressorsEditor value={s.suppressors} onChange={(v) => upd(s.uid, { suppressors: v })} />}
+                {exits && !d.simulate && <MoneyEditor value={s.money} onChange={(v) => upd(s.uid, { money: v })} />}
                 {s.id === 'rsi-bol' && (() => {
                   const rsiUid = `sig-${s.uid}-rsi`, bbUid = `sig-${s.uid}-bb`
                   const has = p.indicators.some((i) => i.uid === rsiUid || i.uid === bbUid)
@@ -328,7 +330,7 @@ function SignalsTab(p: Props) {
                           <tr><td>Résultat net (frais {q.cost} pips/trade)</td><td className={r.stats.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.netPips)} pips</td></tr>
                           {r.stats.trades > 0 && <tr><td>Net par trade</td><td className={r.stats.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.netPips / r.stats.trades, 2)} pips</td></tr>}
                           {r.stats.blocked.signals > 0 && <>
-                            <tr className="supp-row"><td colSpan={2}><strong>⛔ Trades non pris (suppresseurs) : {r.stats.blocked.signals}</strong></td></tr>
+                            <tr className="supp-row"><td colSpan={2}><strong>⛔ Trades non pris (suppresseurs, money management) : {r.stats.blocked.signals}</strong></td></tr>
                             <tr className="supp-row"><td>Clôturés (simulés)</td><td>{r.stats.blocked.trades} · {r.stats.blocked.trades ? Math.round((100 * r.stats.blocked.wins) / r.stats.blocked.trades) : 0} % gagnants</td></tr>
                             <tr className="supp-row"><td>Ce qu'ils auraient donné (net)</td><td className={r.stats.blocked.netPips >= 0 ? 'up' : 'down'}>{sgn(r.stats.blocked.netPips)} pips
                               <span className="muted small"> → {r.stats.blocked.netPips > 0 ? 'manqué' : 'évité'}</span></td></tr>
