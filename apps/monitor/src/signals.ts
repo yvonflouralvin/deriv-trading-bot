@@ -80,7 +80,14 @@ const exitParams = (tp: number, sl: number): IndicatorParam[] => [
   { key: 'sl', label: 'Stop (pips, 0 = aucun)', default: sl, min: 0, max: 5000, step: 1 },
   { key: 'one', label: 'Trades ouverts en même temps (0 = sans limite, 1 = un à la fois)', default: 1, min: 0, max: 100, step: 1 },
   { key: 'cost', label: 'Frais par trade (pips)', default: 2.6, min: 0, max: 100, step: 0.1 },
+  onOff('inv', 'Trade inverse : chaque trade est pris dans le sens OPPOSÉ au signal (objectif et stop de figure échangés)', 0),
 ]
+
+/** trade inverse : achat ↔ vente ; l'objectif proposé par l'outil devient le stop et inversement */
+function invertSignal(r: RawSignal, short: string): RawSignal {
+  return { ...r, side: r.side === 'up' ? 'down' : 'up', target: r.stop, stop: r.target, label: `${r.label ?? short} ⇄`,
+           detail: `trade inverse (signal d’origine : ${r.side === 'up' ? 'achat' : 'vente'}) · ${r.detail}` }
+}
 
 // ---- chandeliers ------------------------------------------------------------------------------------
 function candles(b: Candle[], p: Record<string, number>): RawSignal[] {
@@ -443,7 +450,7 @@ function aiTrend(b: Candle[], p: Record<string, number>, pip: number): RawSignal
 {
   const seenKeys = new Set<string>()
   const uniq = (l: IndicatorParam[]) => l.filter((x) => (seenKeys.has(x.key) ? false : (seenKeys.add(x.key), true)))
-  const sub = (id: string) => SIGNAL_TOOLS.find((x) => x.id === id)!.params.filter((x) => !['tp', 'sl', 'one', 'cost', 'figTp', 'figSl'].includes(x.key))
+  const sub = (id: string) => SIGNAL_TOOLS.find((x) => x.id === id)!.params.filter((x) => !['tp', 'sl', 'one', 'cost', 'figTp', 'figSl', 'inv'].includes(x.key))
   SIGNAL_TOOLS.push({
     id: 'ia-trend', name: 'IA grande UT + signaux (RSI/BOL, Bougies, Figures)', short: 'IA H4 + signaux',
     description: 'Une IA de direction calculée sur une grande unité de temps (H4 par défaut) donne le sens fort ; seuls les signaux '
@@ -526,7 +533,7 @@ function confirmTool(b: Candle[], p: Record<string, number>, pip: number): RawSi
 {
   const seenKeys = new Set<string>()
   const uniq = (l: IndicatorParam[]) => l.filter((x) => (seenKeys.has(x.key) ? false : (seenKeys.add(x.key), true)))
-  const sub = (id: string) => SIGNAL_TOOLS.find((x) => x.id === id)!.params.filter((x) => !['tp', 'sl', 'one', 'cost', 'figTp', 'figSl'].includes(x.key))
+  const sub = (id: string) => SIGNAL_TOOLS.find((x) => x.id === id)!.params.filter((x) => !['tp', 'sl', 'one', 'cost', 'figTp', 'figSl', 'inv'].includes(x.key))
   SIGNAL_TOOLS.push({
     id: 'confirm', name: 'Signal UT supérieure + confirmation (UT du graphique)', short: 'Sup. + confirmation',
     description: 'Sur l’unité de temps supérieure choisie (H1 ou H4), le DERNIER signal Figures ou Bougies (bougie clôturée) donne le '
@@ -625,6 +632,11 @@ export function newSignalTool(id: string): SignalInstance {
 }
 
 export function signalToolLabel(s: SignalInstance): string {
+  const base = toolLabel(s)
+  return s.params.inv ? `${base} · trade inverse` : base
+}
+
+function toolLabel(s: SignalInstance): string {
   const d = signalToolDef(s.id)
   if (!d) return s.id
   const q = { ...Object.fromEntries(d.params.map((x) => [x.key, x.default])), ...s.params }
@@ -681,7 +693,7 @@ export function computeSignals(s: SignalInstance, bars: Candle[], pip: number, t
     }
     return { uid: s.uid, label: signalToolLabel(s), tf, bars: closed.length, list, stats: st }
   }
-  const raw = d.detect(closed, q, pip)
+  const raw = d.detect(closed, q, pip).map((r) => (q.inv && !r.mark ? invertSignal(r, d.short) : r))
   const tp = q.tp > 0 ? q.tp * pip : null, sl = q.sl > 0 ? q.sl * pip : null
   const exits = tp != null || sl != null || Boolean(q.figTp) || Boolean(q.figSl)
   const maxOpen = exits && q.one >= 1 ? Math.round(q.one) : Infinity
