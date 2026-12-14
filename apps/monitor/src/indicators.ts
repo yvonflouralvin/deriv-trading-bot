@@ -6,6 +6,7 @@ import type { Candle } from './api'
 import { detectFigures, figureParams } from './figures'
 import { aiResult } from './aiClient'
 import { AI_DEFAULTS, MODEL_HELP, MODEL_NAMES } from './ai'
+import { moveCone, regime, touchProb } from './forecastIndicators'
 
 export interface IndicatorParam {
   key: string
@@ -601,6 +602,48 @@ export const INDICATORS: IndicatorDef[] = [
       return { lines: [line(`Mvt ${p.n}`, c[0], b, b.map((x, i) => (i < p.n || A[i] == null || !A[i] ? null : (x.close - b[i - p.n].close) / A[i]!)))],
                levels: [-p.x, 0, p.x], precision: 2 }
     },
+  },
+  {
+    id: 'touch', name: 'Probabilité de toucher (référence hasard d’un trade)', short: 'P(toucher)', placement: 'pane',
+    description: 'Pour un achat à la clôture avec cet objectif et ce stop (pips) : probabilité que le prix touche l’objectif avant le stop '
+      + '(courbe épaisse) ou le stop avant l’objectif, dans les N prochaines bougies, SI le marché est au hasard avec la volatilité '
+      + 'actuelle. Les lignes de repère : la part de trades gagnants que donne le hasard (stop ÷ (objectif + stop)), et celle qu’il '
+      + 'faut, frais compris. Un outil de signaux ne vaut quelque chose que s’il fait mieux que ces chiffres. Le score compare '
+      + 'l’annoncé à ce qui est réellement arrivé sur l’historique chargé. Sert aussi à choisir objectif / stop / durée réalistes.',
+    params: [{ key: 'tp', label: 'Objectif (pips, 0 = aucun)', default: 20, min: 0, max: 100000, step: 1 },
+             { key: 'sl', label: 'Stop (pips, 0 = aucun)', default: 20, min: 0, max: 100000, step: 1 },
+             { key: 'n', label: 'Horizon (bougies)', default: 24, min: 1, max: 2000 },
+             { key: 'vol', label: 'Volatilité mesurée sur (bougies)', default: 100, min: 10, max: 2000 },
+             { key: 'cost', label: 'Frais par trade (pips)', default: 2.6, min: 0, max: 1000, step: 0.1 }],
+    colors: ['#26a69a', '#ef5350'],
+    compute: (b, p, c) => touchProb(b, p, c),
+  },
+  {
+    id: 'cone', name: 'Cône de mouvement attendu (amplitude des N prochaines bougies)', short: 'Cône', placement: 'overlay',
+    description: 'Prévoit la TAILLE du prochain mouvement, pas son sens : zone où le prix devrait finir dans N bougies avec 68 % '
+      + '(traits pleins) et 95 % (pointillés) de chances. Volatilité récente sur 3 horizons (12, 48, 240 bougies) et profil horaire '
+      + '(l’ouverture de Londres ou de New York bouge plus que la nuit), appris sans voir le futur. Sur l’historique, la zone est '
+      + 'tracée à l’heure qu’elle visait (on voit si le prix y est resté) ; à droite, le cône qui part de la dernière bougie. '
+      + 'Calage : la largeur est corrigée d’après les écarts réellement observés jusque-là (les marchés ont plus de gros écarts '
+      + 'qu’une courbe en cloche). Le score « dans la zone 68 % » doit être proche de 68 %. Sert à placer objectif et stop, et à ne pas trader quand le '
+      + 'mouvement attendu est à peine plus grand que les frais.',
+    params: [{ key: 'n', label: 'Horizon (bougies)', default: 12, min: 1, max: 500 },
+             { key: 'profile', label: 'Profil horaire (1 = oui)', default: 1, min: 0, max: 1, step: 1 },
+             { key: 'calib', label: 'Calage sur les écarts réels passés (1 = oui)', default: 1, min: 0, max: 1, step: 1 },
+             { key: 'cost', label: 'Frais par trade (pips)', default: 2.6, min: 0, max: 1000, step: 0.1 }],
+    colors: ['#90caf9', '#5c6bc0'],
+    compute: (b, p, c) => moveCone(b, p, c),
+  },
+  {
+    id: 'regime', name: 'Régime du marché : tendance, oscillation ou hasard', short: 'Régime', placement: 'pane',
+    description: 'Ratio de variance : le mouvement sur q bougies comparé à q fois le mouvement d’une bougie, sur les W dernières '
+      + 'bougies. 1 = hasard ; au-dessus de la bande (vert) = les mouvements se prolongent (tendance) ; au-dessous (rouge) = ils '
+      + 'se défont (retour à la moyenne). La bande = ce que le hasard seul peut donner. Le titre indique si le régime d’un bloc '
+      + 'de W bougies annonce celui du bloc suivant (corrélation) : s’il ne se prolonge pas, il ne sert pas à choisir sa stratégie.',
+    params: [{ key: 'q', label: 'Mouvement mesuré sur q bougies', default: 8, min: 2, max: 200 },
+             { key: 'w', label: 'Fenêtre W (bougies)', default: 240, min: 20, max: 5000 }],
+    colors: ['#b0bec5', '#66bb6a', '#ef5350'],
+    compute: (b, p, c) => regime(b, p, c),
   },
 ]
 

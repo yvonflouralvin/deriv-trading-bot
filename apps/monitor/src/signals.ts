@@ -11,6 +11,7 @@ import { aiModelName, aiParamDefs, aiParamsOf, aiServerParamDefs, atrSeries, bol
 import { aiContext, aiResult, aiServerSeries, closedCandles } from './aiClient'
 import { detectFigures, figureParams } from './figures'
 import { DERIV_FEES, tradeCalc } from './instruments'
+import { compression, roundLevels, shocks } from './structureSignals'
 
 export interface ToolSignal {
   time: number                  // ouverture de la bougie du signal (le signal est connu à sa clôture)
@@ -544,6 +545,75 @@ function confirmTool(b: Candle[], p: Record<string, number>, pip: number): RawSi
     note: 'Outil nouveau (déc. 2026), non évalué : regardez le bilan des trades.',
     detect: (b, p, pip) => confirmTool(b, p, pip),
   })
+}
+
+// ---- signaux « de structure » (déc. 2026) : voir structureSignals.ts --------------------------------------------
+{
+  const NEW = 'Outil nouveau (déc. 2026), non évalué. Comparez avec son mode contrôle et regardez le bilan sur plusieurs paires avant d\u2019y croire.'
+  SIGNAL_TOOLS.push(
+    {
+      id: 'compression', name: 'Compression puis expansion (entrer au début du mouvement)', short: 'Compression',
+      description: 'Quand la largeur des bandes de Bollinger est parmi les plus basses des dernières bougies, le marché est comprimé : un '
+        + 'mouvement va venir, sans qu\u2019on sache dans quel sens. L\u2019outil mémorise la « boîte » (plus haut / plus bas des dernières '
+        + 'bougies) et donne le signal à la première clôture au-delà d\u2019un bord, dans le délai. Entrée à la clôture de la cassure '
+        + '(un ordre stop placé au bord entrerait un peu plus tôt). Options : objectif = hauteur de la boîte, stop = bord opposé. '
+        + 'Mode contrôle : trade à l\u2019inverse de la cassure.',
+      params: [
+        { key: 'bb', label: 'Bollinger : période', default: 20, min: 5, max: 200 },
+        { key: 'look', label: 'Comparer la largeur aux N dernières bougies', default: 120, min: 20, max: 2000 },
+        { key: 'pct', label: 'Compression : largeur dans les X % les plus basses', default: 10, min: 1, max: 50 },
+        { key: 'box', label: 'Boîte : nombre de bougies', default: 6, min: 2, max: 100 },
+        { key: 'wait', label: 'Délai pour la cassure (bougies)', default: 12, min: 1, max: 200 },
+        { key: 'buf', label: 'Marge au-delà du bord (pips)', default: 0, min: 0, max: 500, step: 0.5 },
+        { key: 'mode', label: 'Sens du trade', default: 0, min: 0, max: 1, step: 1, options: ['Dans le sens de la cassure', 'Contrôle : à l\u2019inverse'] },
+        onOff('figTp', 'Objectif = hauteur de la boîte'),
+        onOff('figSl', 'Stop = bord opposé de la boîte'),
+        ...exitParams(0, 0),
+      ],
+      color: { up: '#66bb6a', down: '#ef5350' },
+      note: NEW,
+      detect: (b, p, pip) => compression(b, p, pip),
+    },
+    {
+      id: 'round', name: 'Niveaux ronds (rejet ou cassure)', short: 'Niveaux ronds',
+      description: 'Sur le forex, les ordres se concentrent sur les chiffres ronds (1,1000, 1,1050…) : les prises de bénéfice pile dessus '
+        + '(le prix y rebondit plus souvent), les stops juste au-delà (le prix accélère quand le niveau cède) — études de C. Osler, '
+        + 'Réserve fédérale de New York. Rejet : la bougie touche le niveau et clôture du côté d\u2019où elle venait → trade à l\u2019opposé '
+        + 'du niveau. Cassure : la clôture franchit le niveau d\u2019au moins « dépassement » pips → trade dans le sens de la cassure. '
+        + 'Contrôle : un décalage (ex. 23 pips) remplace les niveaux ronds par des niveaux quelconques, qui ne devraient rien donner.',
+      params: [
+        { key: 'step', label: 'Pas des niveaux (pips ; 50 = 1,1000 / 1,1050… ; 100 = 1,1000 / 1,1100…)', default: 50, min: 1, max: 100000 },
+        { key: 'mode', label: 'Signaux', default: 2, min: 0, max: 2, step: 1, options: ['Rejet seulement', 'Cassure seulement', 'Les deux'] },
+        { key: 'over', label: 'Cassure : dépassement mini (pips) ; aussi la marge du stop', default: 5, min: 0, max: 1000, step: 0.5 },
+        { key: 'offset', label: 'Décalage des niveaux (pips, 0 = vrais niveaux ronds ; autre = contrôle)', default: 0, min: 0, max: 100000 },
+        onOff('figTp', 'Rejet : objectif = 1 × la distance au stop'),
+        onOff('figSl', 'Stop = juste de l\u2019autre côté du niveau'),
+        ...exitParams(0, 0),
+      ],
+      color: { up: '#29b6f6', down: '#ffca28' },
+      note: NEW,
+      detect: (b, p, pip) => roundLevels(b, p, pip),
+    },
+    {
+      id: 'shock', name: 'Réaction aux chocs (bougie anormale)', short: 'Chocs',
+      description: 'Une bougie anormale (étendue ou corps ≥ k × l\u2019ATR des bougies précédentes) vient souvent d\u2019un flux forcé : '
+        + 'annonce, liquidation. Après « attente » bougies, l\u2019outil trade dans le sens du choc (prolongement) ou contre (retour). '
+        + 'Les deux modes se comparent l\u2019un à l\u2019autre : si aucun ne gagne, le choc ne dit rien. Peu de signaux : jugez sur plusieurs paires. '
+        + 'Option : stop = extrémité de la bougie choc.',
+      params: [
+        { key: 'k', label: 'Taille du choc (× ATR)', default: 3, min: 1, max: 20, step: 0.5 },
+        { key: 'measure', label: 'Mesure', default: 0, min: 0, max: 1, step: 1, options: ['Étendue (haut − bas)', 'Corps (ouverture → clôture)'] },
+        { key: 'atr', label: 'ATR : période', default: 14, min: 2, max: 200 },
+        { key: 'wait', label: 'Attente avant l\u2019entrée (bougies)', default: 0, min: 0, max: 50 },
+        { key: 'mode', label: 'Sens du trade', default: 0, min: 0, max: 1, step: 1, options: ['Dans le sens du choc', 'Contre le choc (retour)'] },
+        onOff('figSl', 'Stop = extrémité de la bougie choc', 0),
+        ...exitParams(20, 20),
+      ],
+      color: { up: '#ab47bc', down: '#ff7043' },
+      note: NEW,
+      detect: (b, p, pip) => shocks(b, p, pip),
+    },
+  )
 }
 
 export const signalToolDef = (id: string) => SIGNAL_TOOLS.find((d) => d.id === id)
