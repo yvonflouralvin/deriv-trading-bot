@@ -653,7 +653,7 @@ export default function Chart(p: Props) {
     const c = chart.current
     if (!c) return
     const list = latest.current.indicators.filter((i) => i.visible && indicatorDef(i.id) && shownOnTf(i.tfs, view.current.tf))
-    const key = JSON.stringify([view.current.replay, list.map((i) => [i.uid, i.id, i.params, i.colors])])
+    const key = JSON.stringify([view.current.replay, !!latest.current.replay?.curve, list.map((i) => [i.uid, i.id, i.params, i.colors])])
     const outs = list.map((i) => ({ i, def: indicatorDef(i.id)!, out: indicatorDef(i.id)!.compute(bars.current, i.params, i.colors) }))
     if (key !== indSeries.current.key) {
       indSeries.current.series.forEach((x) => c.removeSeries(x))
@@ -683,7 +683,7 @@ export default function Chart(p: Props) {
       }
       // relecture : courbe du solde du backtest dans le dernier panneau
       equity.current = null; realized.current = null
-      if (view.current.replay) {
+      if (view.current.replay && latest.current.replay?.curve) {   // relecture seule (sans stratégie) : pas de panneau de compte
         const pf = { type: 'price' as const, precision: 2, minMove: 0.01 }
         const ep = ++pane
         realized.current = c.addSeries(LineSeries, { color: '#9598a1', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'solde réalisé $',

@@ -8,7 +8,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { SeriesMarker, Time, UTCTimestamp } from 'lightweight-charts'
 import type { ChartHandle, ReplayDecor, ReplaySource } from './Chart'
 import { api, type BtSession, type Candle, type Timeframe, type WatchItem } from './api'
-import { computeSignals, SIGNAL_TOOLS, signalToolDef, signalToolLabel, type SignalInstance, type ToolSignal } from './signals'
+import { computeSignals, SIGNAL_TOOLS, signalToolDef, signalToolLabel, type SignalInstance, type SignalToolDef, type ToolSignal } from './signals'
 import type { IndicatorInstance } from './indicators'
 import { AI_READY_EVENT, setAiContext } from './aiClient'
 import { DERIV_FEES, isForex, pipSize, tradeCalc, usd } from './instruments'
@@ -93,9 +93,19 @@ interface Run {
   src: ReplaySource               // ce que rejoue le graphique
 }
 
+/** « aucune stratégie » : relecture du graphique seule (signaux, indicateurs et dessins de la boîte à outils), sans trade */
+const NONE: SignalToolDef = {
+  id: 'none', name: 'Aucune (relecture du graphique seule, sans trade)', short: 'Relecture',
+  description: 'Le graphique est rejoué bougie par bougie sans stratégie ni trade : ajoutez des indicateurs et des outils de signaux '
+    + 'avec la 🧰 boîte à outils pour regarder leurs signaux apparaître et chercher des schémas, sans rien voir de la suite.',
+  params: [], color: { up: '#787b86', down: '#787b86' }, note: '', detect: () => [],
+}
+const toolOf = (id: string) => (id === NONE.id ? NONE : signalToolDef(id))
+const runLabel = (s: SignalInstance) => (s.id === NONE.id ? 'Relecture seule (sans stratégie)' : signalToolLabel(s))
+
 /** réglages effectifs d'un backtest (outil, objectif / stop imposés, commission) à partir des préférences */
 function derive(cfg: BtPrefs) {
-  const d = signalToolDef(cfg.toolId) ?? SIGNAL_TOOLS[0]
+  const d = toolOf(cfg.toolId) ?? SIGNAL_TOOLS[0]
   const q: Record<string, number> = { ...defaults(d.id), ...(cfg.params[d.id] ?? {}) }
   // objectif / stop imposés (points → pips de l'outil) ; 0 = ceux de la stratégie
   const pt = pointSize(cfg.symbol), pip = pipSize(cfg.symbol)
@@ -125,7 +135,7 @@ function summarize(r: Run, cur: number, nX: number) {
     balance0: r.balance, balance: bal, pct: (100 * (bal - r.balance)) / r.balance, trades: closed.length, wins,
     winRate: closed.length ? wins / closed.length : 0, grossPts: gross, netPts: net, unit: isForex(r.symbol) ? 'pips' : 'points',
     maxDrawdown: dd, maxDrawdownCapital: r.capDd[cur - r.start] ?? 0, ruin: r.ruin, endTime: r.bars[cur].time, complete: cur >= r.bars.length - 1, lot: r.lot, commission: r.comm,
-    label: signalToolLabel(r.inst),
+    label: runLabel(r.inst),
     blocked: blockedSummary(r, r.bars[cur].time),
   }
 }
@@ -184,6 +194,7 @@ export default function Backtest(p: Props) {
   })
 
   const { d, q, qRun, pt, pip, comm, key: settingsKey } = derive(bt)
+  const none = d.id === NONE.id
   const [sessions, setSessions] = useState<BtSession[]>([])
   const [saved, setSaved] = useState<{ id: number; at: string } | null>(null)
 
@@ -202,7 +213,7 @@ export default function Backtest(p: Props) {
       if (r.savedId != null) await api.btSessionPatch(r.savedId, { summary: sum, trades })
       else {
         const tfName = p.timeframes.find((x) => x.tf === r.tf)?.label ?? `${r.tf}s`
-        const s = await api.btSessionCreate({ name: `${signalToolDef(r.inst.id)?.short ?? r.inst.id} · ${r.symbol} ${tfName} · ${r.cfg.from} → ${r.cfg.to}`,
+        const s = await api.btSessionCreate({ name: `${toolOf(r.inst.id)?.short ?? r.inst.id} · ${r.symbol} ${tfName} · ${r.cfg.from} → ${r.cfg.to}`,
           symbol: r.symbol, tf: r.tf, tool: r.inst.id, period_from: r.cfg.from, period_to: r.cfg.to,
           settings: { ...r.cfg, params: { [r.inst.id]: r.cfg.params[r.inst.id] ?? {} }, tools: p.tools(r.symbol) }, summary: sum, trades })
         r.savedId = s.id
@@ -240,7 +251,7 @@ export default function Backtest(p: Props) {
   /** décor du graphique à l'heure T (trades de la stratégie testée, solde, trade en cours), recalculé si besoin */
   function makeDecor(r: Run): (T: number) => ReplayDecor {
     let key = '', last: ReplayDecor = { markers: [], segments: [], lines: [] }
-    const def = signalToolDef(r.inst.id)!
+    const def = toolOf(r.inst.id) ?? NONE
     const toPts = r.pip / pointSize(r.symbol)
     return (T) => {
       const upto = (l: ToolSignal[], at: (x: ToolSignal) => number) => { const k = l.findIndex((x) => at(x) > T); return k < 0 ? l.length : k }
@@ -347,7 +358,8 @@ export default function Backtest(p: Props) {
       capital.push(b0 + lat); balance.push(b0)
       peak = Math.max(peak, b0 + lat); dd = Math.min(dd, b0 + lat - peak); r.capDd.push(dd)
     }
-    r.src.curve = { start: r.start, capital, balance }
+    // relecture seule : pas de compte, pas de courbe de capital
+    r.src.curve = r.inst.id === NONE.id ? undefined : { start: r.start, capital, balance }
     r.nE = r.nX = -1
   }
 
@@ -490,6 +502,7 @@ export default function Backtest(p: Props) {
             <label><span>Du</span><input type="date" value={bt.from} onChange={(e) => set({ from: e.target.value })} /></label>
             <label><span>Au (inclus)</span><input type="date" value={bt.to} onChange={(e) => set({ to: e.target.value })} /></label>
           </div>
+          {!none && <>
           <div className="bt-row">
             <label><span>Solde de départ ($)</span><NumberField min={1} max={10_000_000} step={1} value={bt.balance} onChange={(v) => { if (v != null) set({ balance: v }) }} /></label>
             <label><span>Lot par trade</span><NumberField min={0.001} max={1000} step={0.01} value={bt.lot} onChange={(v) => { if (v != null) set({ lot: v }) }} /></label>
@@ -502,8 +515,10 @@ export default function Backtest(p: Props) {
             <NumberField min={0} max={5} step={0.001} value={bt.commPct} onChange={(v) => { if (v != null) set({ commPct: v }) }} /></label>
           <p className="muted small">1 point = {isForex(bt.symbol) ? `1 pip (${pt})` : '1,0 du prix'} sur cet actif.
             Marge d'un trade : ≈ {usd(marginNeed).replace('+', '')} (levier 100) ; commission de {comm.toLocaleString('fr-FR')} % incluse dans le solde.</p>
+          </>}
           <label><span>Stratégie (outil de signaux)</span>
             <select value={d.id} onChange={(e) => set({ toolId: e.target.value })}>
+              <option value={NONE.id}>{NONE.name}</option>
               {SIGNAL_TOOLS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select></label>
           {p.chartTools.length > 0 && (
@@ -518,6 +533,7 @@ export default function Backtest(p: Props) {
               </select></label>
           )}
           <p className="muted small">{d.description}</p>
+          {!none && <>
           <details>
             <summary className="small">Réglages ({d.params.length})</summary>
             <div className="tb-params">
@@ -549,18 +565,26 @@ export default function Backtest(p: Props) {
               <LossOptEditor value={bt.lossOpt} onChange={(v) => set({ lossOpt: v })} unit="points" scale={pip / pt} />
             </details>
           )}
+          </>}
           <p className="muted small">
             Le graphique de droite est le graphique réel, en relecture : objets de dessin, indicateurs, outils de signaux, zones,
             projections, tendances et news y sont disponibles (barre de gauche et 🧰 boîte à outils). Rien de ce qui suit la bougie
             jouée n'y apparaît. Les dessins et outils du backtest sont rangés à part de ceux du graphique réel.
           </p>
           <button className="primary bt-go" disabled={phase === 'loading'} onClick={() => launch()}>
-            {phase === 'loading' ? 'Chargement…' : r ? '▶ Relancer' : '▶ Lancer le backtest'}</button>
+            {phase === 'loading' ? 'Chargement…' : r ? '▶ Relancer' : none ? '▶ Lancer la relecture' : '▶ Lancer le backtest'}</button>
           {stale && <p className="small warn">Réglages modifiés : relancez pour les appliquer.</p>}
           {msg && <p className="muted small">{msg}</p>}
         </div>
 
-        {r && (
+        {r && r.inst.id === NONE.id && (
+          <div className="tb-card">
+            <strong className="small">Relecture au {fmtDate(T)}</strong>
+            <p className="muted small">Aucune stratégie : pas de trade ni de bilan. Les signaux des outils ajoutés avec la 🧰 boîte à outils
+              apparaissent au fil de la lecture ; ⏭ +1 avance d'une bougie, la barre de lecture permet de revenir en arrière.</p>
+          </div>
+        )}
+        {r && r.inst.id !== NONE.id && (
           <div className="tb-card">
             <strong className="small">Bilan au {fmtDate(T)}</strong>
             <table className="tb-table bt-stats">
@@ -690,7 +714,7 @@ export default function Backtest(p: Props) {
                    onChange={(e) => { setPhase('paused'); show(Number(e.target.value)) }} title="Avancer / reculer dans l'historique" />
           )}
           <span className="muted small">
-            {r ? `${r.symbol} · ${tfLabel(r.tf)} · ${fmtDate(T)} · ${pct(progress)}${phase === 'done' ? ' · terminé' : ''}${saved ? ` · séance n° ${saved.id} enregistrée à ${saved.at}` : ''}` : 'Choisissez une stratégie et lancez le backtest.'}
+            {r ? `${r.symbol} · ${tfLabel(r.tf)} · ${fmtDate(T)} · ${pct(progress)}${phase === 'done' ? ' · terminé' : ''}${saved ? ` · séance n° ${saved.id} enregistrée à ${saved.at}` : ''}` : 'Choisissez une stratégie (ou « Aucune » pour une simple relecture) et lancez le backtest.'}
           </span>
         </div>
         <div className="bt-chart">{p.children}</div>
